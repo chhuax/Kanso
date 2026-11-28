@@ -174,9 +174,7 @@ fn parse_args() -> Args {
         home_dir(),
     );
     #[cfg(target_os = "macos")]
-    let default_dir = home_dir()
-        .map(|h| h.join("Library/Application Support/Kanso"))
-        .unwrap_or_else(|| std::env::temp_dir().join("Kanso"));
+    let default_dir = macos_data_dir(home_dir());
     let mut args = Args {
         selftest: false,
         timeout_secs: 30,
@@ -276,6 +274,29 @@ fn linux_data_directory_follows_xdg_without_reading_user_environment() {
             home.join(".local/share/Kanso")
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_data_dir(home: Option<PathBuf>) -> PathBuf {
+    // 与原 macOS 版、钥匙串 service 和 MCP 端点共用 `BUNDLE_ID` 目录，发布后不能改。
+    home.map(|path| path.join("Library/Application Support"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join(BUNDLE_ID)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_data_directory_uses_bundle_id_under_application_support() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    assert_eq!(
+        macos_data_dir(Some(home.clone())),
+        home.join("Library/Application Support/com.chhuax.kanso")
+    );
+    assert_eq!(
+        macos_data_dir(None),
+        std::env::temp_dir().join("com.chhuax.kanso")
+    );
 }
 
 /// 把核心事件（任意工作线程）转进 UI 线程的通道。
