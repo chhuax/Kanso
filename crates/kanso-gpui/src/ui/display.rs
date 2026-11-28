@@ -131,8 +131,11 @@ pub(crate) fn terminal_font() -> Font {
         "Noto Sans CJK SC",
         "Noto Sans Symbols 2",
     ];
+    // 不显式列出 "PingFang SC"：macOS 存在 PingFangUI.ttc 与 PingFang.ttc 两份字形表不同
+    // 但 PostScript 名同为 PingFangSC-Regular 的字体，显式指定会命中 PingFangUI.ttc，
+    // 与其他文本走系统默认回退命中的 PingFang.ttc 在 GPUI 按 PostScript 名缓存时碰撞导致中文错字。
     #[cfg(target_os = "macos")]
-    let platform_fonts = ["SF Mono", "Menlo", "PingFang SC", "Apple Symbols"];
+    let platform_fonts = ["SF Mono", "Menlo", "Apple Symbols"];
     fallbacks.extend(platform_fonts.into_iter().map(str::to_owned));
     Font {
         family: family.into(),
@@ -202,9 +205,42 @@ pub(crate) fn system_languages() -> Vec<String> {
         .collect()
 }
 
-/// Unix 上按 POSIX 语言环境变量取界面语言。
-#[cfg(unix)]
+/// macOS 上从 Finder / Launchpad 启动 `.app` 时通常没有 `LANG`/`LC_ALL`，
+/// 优先读 CoreFoundation 的系统首选语言列表，取不到再回退 POSIX 环境变量。
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // CoreFoundation 只有 C 接口；所有权由 CFArray::wrap_under_create_rule 托管。
 pub(crate) fn system_languages() -> Vec<String> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::locale::CFLocaleCopyPreferredLanguages;
+
+    // SAFETY: CFLocaleCopyPreferredLanguages 按 Create Rule 返回新建的 CFArray<CFString>，
+    // 判空后立即交由 CFArray::wrap_under_create_rule 在离开作用域时自动释放。
+    let raw = unsafe { CFLocaleCopyPreferredLanguages() };
+    if !raw.is_null() {
+        let langs: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(raw) };
+        let list: Vec<String> = langs
+            .iter()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    posix_system_languages()
+}
+
+/// Linux 等其他 Unix 平台按 POSIX 语言环境变量取界面语言。
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn system_languages() -> Vec<String> {
+    posix_system_languages()
+}
+
+/// 按 POSIX 语言环境变量取界面语言。
+#[cfg(unix)]
+fn posix_system_languages() -> Vec<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
@@ -284,7 +320,7 @@ pub(crate) fn apply_titlebar(window: &Window) {
 #[cfg(not(windows))]
 pub(crate) fn apply_titlebar(_window: &Window) {}
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::posix_locale;
 
@@ -296,5 +332,25 @@ mod tests {
         assert_eq!(posix_locale("C"), None);
         assert_eq!(posix_locale("POSIX"), None);
         assert_eq!(posix_locale(""), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_terminal_font_omits_explicit_pingfang() {
+        let font = super::terminal_font();
+        let list = font.fallbacks.expect("应配置平台回退字体");
+        assert!(
+            !list
+                .fallback_list()
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("PingFang SC")),
+            "macOS 回退列表不应显式包含 PingFang SC，避免与 PingFang.ttc 同名碰撞"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_languages_returns_non_empty() {
+        assert!(!super::system_languages().is_empty());
     }
 }

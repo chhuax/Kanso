@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    ClickEvent, Context, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy, Task,
+    ClickEvent, Context, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy, SharedString, Task,
     UniformListScrollHandle, Window, div, point, prelude::*, px, rgb, uniform_list,
 };
 use kanso_core::Core;
@@ -779,7 +779,7 @@ impl Render for FilerView {
             .flex_col()
             .bg(bg)
             .text_color(fg)
-            .font_family("Microsoft YaHei UI")
+            .font_family(SharedString::from(super::display::ui_font_family()))
             .text_size(px(13.0))
             .key_context("Filer")
             .track_focus(&self.focus)

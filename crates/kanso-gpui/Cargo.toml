@@ -36,6 +36,9 @@ gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS 使用 runtime_shaders：启动时由系统 Metal 编译着色器，不依赖 Xcode 的独立 MetalToolchain 组件。
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+# 读取 macOS 系统首选语言（CFLocaleCopyPreferredLanguages）；MIT / Apache-2.0，Cargo.lock 里已有。
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 # 接收 GPUI 的图形后端诊断，写入同一份运行日志（MIT / Apache-2.0）。

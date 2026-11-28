@@ -375,7 +375,7 @@ impl Render for Dialog {
                         .border_1()
                         .border_color(hsla("border.card", a))
                         .bg(hsla("bg.card", a))
-                        .font_family("Cascadia Mono")
+                        .font_family(crate::ui::display::terminal_font().family)
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .child(t.clone()),

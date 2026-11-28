@@ -3659,6 +3659,8 @@ dependencies = [
 name = "kanso-gpui"
 version = "1.1.0"
 dependencies = [
+ "core-foundation 0.10.0",
+ "core-foundation-sys",
  "futures",
  "getrandom 0.4.3",
  "gpui",
