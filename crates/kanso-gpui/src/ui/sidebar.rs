@@ -432,7 +432,7 @@ impl ShellView {
                     cx.stop_propagation();
                     this.cancel_tab_reorder(cx);
                     if ev.click_count == 2 {
-                        this.open_rename_tab_dialog(sid, window, cx);
+                        this.reconnect_tab(sid, window, cx);
                         return;
                     }
                     this.activate_session(sid, window, cx);
