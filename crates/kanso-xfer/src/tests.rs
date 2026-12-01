@@ -1,5 +1,5 @@
 use super::*;
-use crate::wire::{crc16, header, packet};
+use crate::wire::{Frame, crc16, header, packet};
 use std::collections::VecDeque;
 
 #[test]
@@ -20,8 +20,8 @@ fn crc_and_split_sentinel() {
 
 #[test]
 fn memory_transfer_every_byte_value_and_fragmentation() {
-    let source: Vec<u8> = (0..65537).map(|index| index as u8).collect();
-    for fragment in [1, 7, 4096] {
+    for (fragment, len) in [(1, 65_537), (7, 65_537), (64, 300_003), (4096, 300_003)] {
+        let source: Vec<u8> = (0..len).map(|index| index as u8).collect();
         let mut sender = Machine::new(Handshake::Send);
         let mut receiver = Machine::new(Handshake::Receive);
         let mut pending = VecDeque::new();
@@ -54,8 +54,13 @@ fn memory_transfer_every_byte_value_and_fragmentation() {
                     machine.next_file(file)
                 }
                 Action::Offer(_) => machine.accept(),
-                Action::Read => {
-                    let end = (offset + BLOCK_SIZE).min(source.len());
+                Action::Read | Action::ReadBlock(_) => {
+                    let size = if let Action::ReadBlock(size) = action {
+                        size
+                    } else {
+                        BLOCK_SIZE
+                    };
+                    let end = (offset + size).min(source.len());
                     let actions = machine.read(&source[offset..end]);
                     offset = end;
                     actions
@@ -417,4 +422,319 @@ fn continuous_plain_output_after_cancel_is_released_without_waiting_for_silence(
     sentinel.feed(b"!", &mut terminal);
     assert_eq!(terminal, b"prompt$ still printing!");
     assert!(!sentinel.cancel_tail_pending());
+}
+
+#[test]
+fn sentinel_records_zrinit_capabilities_only() {
+    let mut sentinel = Sentinel::default();
+    let mut terminal = Vec::new();
+    assert_eq!(
+        sentinel.feed(&header(1, 0x2300_0000), &mut terminal),
+        Some(Handshake::Send)
+    );
+    assert_eq!(sentinel.take_peer_init(), Some(0x2300_0000));
+    assert_eq!(sentinel.take_peer_init(), None);
+
+    assert_eq!(
+        sentinel.feed(&header(0, 0), &mut terminal),
+        Some(Handshake::Receive)
+    );
+    assert_eq!(sentinel.take_peer_init(), None);
+}
+
+#[test]
+fn streaming_window_uses_crc32_subpackets_and_bounds_in_flight_bytes() {
+    let mut sender = Machine::new(Handshake::Send);
+    sender.set_peer_init(0x2300_0000);
+    sender.start();
+    sender.next_file(Some(FileInfo {
+        name: "stream.bin".into(),
+        size: Some(300_000),
+    }));
+    let actions = sender.receive(&header(9, 0));
+    assert_eq!(actions, vec![Action::ReadBlock(16 * 1024)]);
+
+    let mut sent = 0usize;
+    let mut zdata_count = 0usize;
+    let mut raw_stream = Vec::new();
+    let payload: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+    let mut pending = VecDeque::from(actions);
+    while let Some(action) = pending.pop_front() {
+        match action {
+            Action::ReadBlock(size) => {
+                assert!(size <= 16 * 1024);
+                let end = (sent + size).min(payload.len());
+                let more = sender.read(&payload[sent..end]);
+                sent = end;
+                assert!(sent <= 256 * 1024);
+                pending.extend(more);
+            }
+            Action::Send(bytes) => {
+                if bytes.starts_with(b"*\x18C") {
+                    zdata_count += 1;
+                }
+                raw_stream.extend_from_slice(&bytes);
+            }
+            other => panic!("unexpected action before ack: {other:?}"),
+        }
+    }
+    assert_eq!(sent, 256 * 1024);
+    assert_eq!(zdata_count, 1);
+
+    // 解析首包 ZDATA + 子包确认 CRC32、ZCRCG/ZCRCQ 与未转义控制字符优化
+    let mut buf = raw_stream;
+    let Some(Frame::Header(10, 0, true)) = crate::wire::parse(&mut buf, None).unwrap() else {
+        panic!("expected ZBIN32 ZDATA header");
+    };
+    let mut subpackets = 0usize;
+    let mut ends = Vec::new();
+    while !buf.is_empty() {
+        let Some(Frame::Data(body, end)) = crate::wire::parse(&mut buf, Some(true)).unwrap() else {
+            panic!("expected subpacket");
+        };
+        assert_eq!(body.len(), BLOCK_SIZE);
+        subpackets += 1;
+        ends.push(end);
+    }
+    assert_eq!(subpackets, 256);
+    assert!(ends.contains(&b'i'));
+    assert!(ends.contains(&b'j'));
+
+    // 确认部分窗口后继续推进直至 EOF，先空 ZCRCE 再 ZEOF
+    let actions = sender.receive(&header(3, 128 * 1024));
+    assert_eq!(
+        actions,
+        vec![Action::Acked(128 * 1024), Action::ReadBlock(16 * 1024)]
+    );
+    let rest = sender.read(&payload[sent..]);
+    assert!(matches!(
+        rest.as_slice(),
+        [Action::Send(_), Action::ReadBlock(_)]
+    ));
+    let eof_actions = sender.read(&[]);
+    let [Action::Send(eof_bytes)] = eof_actions.as_slice() else {
+        panic!("expected combined empty ZCRCE + ZEOF");
+    };
+    let mut eof_buf = eof_bytes.clone();
+    assert_eq!(
+        crate::wire::parse(&mut eof_buf, Some(true)).unwrap(),
+        Some(Frame::Data(vec![], b'h'))
+    );
+    assert_eq!(
+        crate::wire::parse(&mut eof_buf, None).unwrap(),
+        Some(Frame::Header(11, payload.len() as u32, true))
+    );
+    assert!(eof_buf.is_empty());
+
+    // State::Next 期间收到晚到的 ZACK 不报错，随后 ZRINIT 补齐 Acked 并触发完成
+    assert!(sender.receive(&header(3, payload.len() as u32)).is_empty());
+    let done = sender.receive(&header(1, 0x2300_0000));
+    assert_eq!(
+        done,
+        vec![
+            Action::Acked(payload.len() as u64),
+            Action::FileDone,
+            Action::NextFile
+        ]
+    );
+}
+
+#[test]
+fn streaming_empty_file_and_control_escaping_and_fallback_behaviors() {
+    // 0 字节文件在流式模式下直接发 ZBIN32 ZEOF，不发 ZDATA
+    let mut sender = Machine::new(Handshake::Send);
+    sender.set_peer_init(0x6300_0000);
+    sender.start();
+    sender.next_file(Some(FileInfo {
+        name: "empty.bin".into(),
+        size: Some(0),
+    }));
+    assert_eq!(
+        sender.receive(&header(9, 0)),
+        vec![Action::ReadBlock(16 * 1024)]
+    );
+    let eof_actions = sender.read(&[]);
+    let [Action::Send(eof)] = eof_actions.as_slice() else {
+        panic!("expected ZEOF");
+    };
+    let mut eof_buf = eof.clone();
+    assert_eq!(
+        crate::wire::parse(&mut eof_buf, None).unwrap(),
+        Some(Frame::Header(11, 0, true))
+    );
+    assert!(eof_buf.is_empty());
+
+    // 始终转义控制字节（0x00..=0x1f / 0x7f / 0xff 等），确保经过堡垒机等通道时不需 -e 也安全
+    let mut encoded = Vec::new();
+    crate::wire::append_packet(&[0x01, 0x18, 0x0d, 0x7f, 0xff], b'j', true, &mut encoded);
+    assert_eq!(
+        &encoded[..10],
+        &[
+            0x18,
+            0x01 ^ 0x40,
+            0x18,
+            0x18 ^ 0x40,
+            0x18,
+            0x0d ^ 0x40,
+            0x18,
+            b'l',
+            0x18,
+            b'm'
+        ]
+    );
+
+    // bufsize != 0（即使带 CANFC32）或缺少 CANFDX/CANOVIO 时退回停等模式且统一发 ZHEX ZEOF
+    for init in [0x2300_0400, 0x2100_0000, 0x2200_0000] {
+        let mut fallback = Machine::new(Handshake::Send);
+        fallback.set_peer_init(init);
+        fallback.start();
+        fallback.next_file(Some(FileInfo {
+            name: "slow.bin".into(),
+            size: Some(10),
+        }));
+        assert_eq!(fallback.receive(&header(9, 0)), vec![Action::Read]);
+        let frames = fallback.read(b"0123456789");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            fallback.receive(&header(3, 10)),
+            vec![Action::Acked(10), Action::Read]
+        );
+        let eof = fallback.read(&[]);
+        let [Action::Send(eof_bytes)] = eof.as_slice() else {
+            panic!("expected ZHEX ZEOF");
+        };
+        let mut eof_buf = eof_bytes.clone();
+        assert_eq!(
+            crate::wire::parse(&mut eof_buf, None).unwrap(),
+            Some(Frame::Header(11, 10, false))
+        );
+    }
+
+    // 越界 ZACK 失败
+    let mut bad_ack = Machine::new(Handshake::Send);
+    bad_ack.set_peer_init(0x2300_0000);
+    bad_ack.start();
+    bad_ack.next_file(Some(FileInfo {
+        name: "bad.bin".into(),
+        size: Some(10),
+    }));
+    bad_ack.receive(&header(9, 0));
+    bad_ack.read(b"0123456789");
+    assert!(matches!(
+        bad_ack.receive(&header(3, 11)).last(),
+        Some(Action::Finished {
+            error: Some(error),
+            ..
+        }) if error == "unexpected acknowledgement"
+    ));
+}
+
+#[test]
+fn streaming_crc16_without_canfc32_and_exact_window_and_regressing_ack() {
+    // 1. 支持 CANFDX|CANOVIO 但不支持 CANFC32（0x0300_0000）：使用 ZHEX ZDATA + CRC16 子包 + ZHEX ZEOF
+    let payload: Vec<u8> = (0..5000).map(|i| (i * 3) as u8).collect();
+    let mut sender = Machine::new(Handshake::Send);
+    sender.set_peer_init(0x0300_0000);
+    sender.start();
+    sender.next_file(Some(FileInfo {
+        name: "crc16.bin".into(),
+        size: Some(payload.len() as u64),
+    }));
+    let mut actions: VecDeque<_> = sender.receive(&header(9, 0)).into();
+    let mut wire_bytes = Vec::new();
+    let mut offset = 0usize;
+    while let Some(action) = actions.pop_front() {
+        match action {
+            Action::ReadBlock(size) => {
+                let end = (offset + size).min(payload.len());
+                let more = sender.read(&payload[offset..end]);
+                offset = end;
+                actions.extend(more);
+            }
+            Action::Send(bytes) => wire_bytes.extend_from_slice(&bytes),
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+    let mut parsed = wire_bytes.clone();
+    assert_eq!(
+        crate::wire::parse(&mut parsed, None).unwrap(),
+        Some(Frame::Header(10, 0, false))
+    );
+    let mut decoded = Vec::new();
+    loop {
+        match crate::wire::parse(&mut parsed, Some(false)).unwrap() {
+            Some(Frame::Data(chunk, end)) => {
+                decoded.extend_from_slice(&chunk);
+                if end == b'h' {
+                    break;
+                }
+            }
+            other => panic!("unexpected subpacket: {other:?}"),
+        }
+    }
+    assert_eq!(decoded, payload);
+    assert_eq!(
+        crate::wire::parse(&mut parsed, None).unwrap(),
+        Some(Frame::Header(11, payload.len() as u32, false))
+    );
+    assert!(parsed.is_empty());
+
+    // 2. 文件大小恰好等于 256 KiB 滑动窗口：发满窗口后暂停，收到 ZACK 后读 EOF 正常收尾
+    let exact_len = 256 * 1024;
+    let exact_payload = vec![0x42u8; exact_len];
+    let mut exact = Machine::new(Handshake::Send);
+    exact.set_peer_init(0x2300_0000);
+    exact.start();
+    exact.next_file(Some(FileInfo {
+        name: "exact.bin".into(),
+        size: Some(exact_len as u64),
+    }));
+    let mut q: VecDeque<_> = exact.receive(&header(9, 0)).into();
+    let mut pos = 0usize;
+    while let Some(action) = q.pop_front() {
+        if let Action::ReadBlock(size) = action {
+            let end = (pos + size).min(exact_len);
+            let more = exact.read(&exact_payload[pos..end]);
+            pos = end;
+            q.extend(more);
+        }
+    }
+    assert_eq!(pos, exact_len);
+    let resumed = exact.receive(&header(3, exact_len as u32));
+    assert_eq!(
+        resumed,
+        vec![
+            Action::Acked(exact_len as u64),
+            Action::ReadBlock(16 * 1024)
+        ]
+    );
+    let eof = exact.read(&[]);
+    assert!(matches!(eof.as_slice(), [Action::Send(_)]));
+    assert_eq!(
+        exact.receive(&header(1, 0x2300_0000)),
+        vec![Action::FileDone, Action::NextFile]
+    );
+
+    // 3. 流式模式下 ZACK 倒退报错 unexpected acknowledgement
+    let mut regress = Machine::new(Handshake::Send);
+    regress.set_peer_init(0x2300_0000);
+    regress.start();
+    regress.next_file(Some(FileInfo {
+        name: "regress.bin".into(),
+        size: Some(65536),
+    }));
+    regress.receive(&header(9, 0));
+    regress.read(&vec![1u8; 16 * 1024]);
+    regress.read(&vec![2u8; 16 * 1024]);
+    assert_eq!(
+        regress.receive(&header(3, 32 * 1024)),
+        vec![Action::Acked(32 * 1024)]
+    );
+    assert!(matches!(
+        regress.receive(&header(3, 16 * 1024)).last(),
+        Some(Action::Finished {
+            error: Some(error),
+            ..
+        }) if error == "unexpected acknowledgement"
+    ));
 }

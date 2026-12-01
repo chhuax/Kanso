@@ -1,7 +1,11 @@
-use crate::wire::{Frame, Handshake, header, packet, parse};
+use crate::wire::{Frame, Handshake, append_bin32_header, append_packet, header, packet, parse};
 
-/// 发送文件每次向调用方请求的最大块大小。
+/// 发送文件每次向调用方请求的最大块大小，同时也是流式子包的最大载荷长度。
 pub const BLOCK_SIZE: usize = 1024;
+/// 流式发送单次向调用方请求的最大读取批量，合并为单个发送动作写往会话。
+const SEND_BATCH: usize = 16 * 1024;
+/// 流式发送允许在途未确认的最大字节数。
+const SEND_WINDOW: u32 = 256 * 1024;
 
 /// 一个待传输文件的元数据。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +35,8 @@ pub enum Action {
     Terminal(Vec<u8>),
     /// 写入文件；成功后调用 written，失败后调用 skip。
     Write(Vec<u8>),
+    /// 发送方向对端已确认的当前文件字节数。
+    Acked(u64),
     /// 当前文件完成。
     FileDone,
     /// 当前文件被跳过。
@@ -65,7 +71,7 @@ enum State {
     Over,
 }
 
-/// ZMODEM 收发状态机。只保留当前读取批次和一个数据子包。
+/// ZMODEM 收发状态机。发送方向在支持全双工流式接收时按滑动窗口批量读取，接收方向只保留当前子包。
 pub struct Machine {
     direction: Handshake,
     state: State,
@@ -73,6 +79,11 @@ pub struct Machine {
     data_crc: Option<bool>,
     header_kind: u8,
     position: u32,
+    acked: u32,
+    peer_streaming: bool,
+    peer_crc32: bool,
+    in_data_frame: bool,
+    read_pending: bool,
     file_accepted: bool,
     received: u32,
     skipped: u32,
@@ -90,11 +101,41 @@ impl Machine {
             data_crc: None,
             header_kind: 0,
             position: 0,
+            acked: 0,
+            peer_streaming: false,
+            peer_crc32: false,
+            in_data_frame: false,
+            read_pending: false,
             file_accepted: false,
             received: 0,
             skipped: 0,
             first_error: None,
             idle_ms: 0,
+        }
+    }
+
+    /// 记录对端 `ZRINIT` 宣告的传输能力（全双工流式、CRC32）。
+    pub fn set_peer_init(&mut self, value: u32) {
+        let [zp0, zp1, _zf1, zf0] = value.to_le_bytes();
+        let bufsize = u16::from_le_bytes([zp0, zp1]);
+        self.peer_streaming = bufsize == 0 && (zf0 & 0x01 != 0) && (zf0 & 0x02 != 0);
+        self.peer_crc32 = zf0 & 0x20 != 0;
+    }
+
+    fn maybe_request_read(&mut self, actions: &mut Vec<Action>) {
+        if self.state != State::Ack || self.read_pending {
+            return;
+        }
+        if self.peer_streaming {
+            let in_flight = self.position.saturating_sub(self.acked);
+            let room = SEND_WINDOW.saturating_sub(in_flight) as usize;
+            if room > 0 {
+                self.read_pending = true;
+                actions.push(Action::ReadBlock(room.min(SEND_BATCH)));
+            }
+        } else if self.position == self.acked {
+            self.read_pending = true;
+            actions.push(Action::Read);
         }
     }
 
@@ -114,6 +155,9 @@ impl Machine {
             return vec![];
         }
         self.position = 0;
+        self.acked = 0;
+        self.in_data_frame = false;
+        self.read_pending = false;
         if let Some(file) = file {
             self.state = State::Position;
             let mut metadata = file.name.into_bytes();
@@ -159,9 +203,27 @@ impl Machine {
         if self.state == State::Over {
             return vec![];
         }
+        self.read_pending = false;
         if bytes.is_empty() {
             self.state = State::Next;
-            vec![Action::Send(header(11, self.position))]
+            let use_crc32 = self.peer_streaming && self.peer_crc32;
+            let was_in_data = std::mem::take(&mut self.in_data_frame);
+            if was_in_data {
+                let mut out = Vec::with_capacity(32);
+                append_packet(&[], b'h', use_crc32, &mut out);
+                if use_crc32 {
+                    append_bin32_header(11, self.position, &mut out);
+                } else {
+                    out.extend_from_slice(&header(11, self.position));
+                }
+                vec![Action::Send(out)]
+            } else if use_crc32 {
+                let mut out = Vec::with_capacity(24);
+                append_bin32_header(11, self.position, &mut out);
+                vec![Action::Send(out)]
+            } else {
+                vec![Action::Send(header(11, self.position))]
+            }
         } else {
             let position = self.position;
             let Some(next) = position.checked_add(bytes.len() as u32) else {
@@ -169,10 +231,30 @@ impl Machine {
             };
             self.position = next;
             self.state = State::Ack;
-            vec![
-                Action::Send(header(10, position)),
-                Action::Send(packet(bytes, b'k')),
-            ]
+            if self.peer_streaming {
+                let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 4 + 64);
+                if !self.in_data_frame {
+                    if self.peer_crc32 {
+                        append_bin32_header(10, position, &mut out);
+                    } else {
+                        out.extend_from_slice(&header(10, position));
+                    }
+                    self.in_data_frame = true;
+                }
+                let mut chunks = bytes.chunks(BLOCK_SIZE).peekable();
+                while let Some(chunk) = chunks.next() {
+                    let end = if chunks.peek().is_some() { b'i' } else { b'j' };
+                    append_packet(chunk, end, self.peer_crc32, &mut out);
+                }
+                let mut actions = vec![Action::Send(out)];
+                self.maybe_request_read(&mut actions);
+                actions
+            } else {
+                vec![
+                    Action::Send(header(10, position)),
+                    Action::Send(packet(bytes, b'k')),
+                ]
+            }
         }
     }
 
@@ -208,8 +290,13 @@ impl Machine {
             return vec![];
         }
         self.idle_ms = 0;
+        let old_len = self.input.len();
         self.input.extend_from_slice(bytes);
-        if self.input.windows(5).any(|part| part == [0x18; 5]) {
+        let scan_from = old_len.saturating_sub(4);
+        if self.input[scan_from..]
+            .windows(5)
+            .any(|part| part == [0x18; 5])
+        {
             self.input.clear();
             return self.finish(true);
         }
@@ -299,23 +386,42 @@ impl Machine {
                                 actions.push(Action::Send(header(8, 0)));
                             }
                         }
-                        (Handshake::Send, 1) if self.state == State::Next => {
-                            actions.extend([Action::FileDone, Action::NextFile]);
-                            self.state = State::Files;
+                        (Handshake::Send, 1) => {
+                            if !self.in_data_frame {
+                                self.set_peer_init(value);
+                            }
+                            if self.state == State::Next {
+                                if self.position > self.acked {
+                                    self.acked = self.position;
+                                    actions.push(Action::Acked(u64::from(self.position)));
+                                }
+                                actions.extend([Action::FileDone, Action::NextFile]);
+                                self.state = State::Files;
+                            }
                         }
                         (Handshake::Send, 9) => {
                             if value != 0 {
                                 actions.extend(self.fail("resume is not supported".into()));
                             } else if self.state == State::Position {
                                 self.state = State::Ack;
-                                actions.push(Action::Read);
+                                self.acked = 0;
+                                self.in_data_frame = false;
+                                self.read_pending = false;
                             } else {
                                 actions.extend(self.fail("peer requested retransmission".into()));
                             }
                         }
                         (Handshake::Send, 3) if self.state == State::Ack => {
-                            if value == self.position {
-                                actions.push(Action::Read);
+                            let valid = if self.peer_streaming {
+                                value >= self.acked && value <= self.position
+                            } else {
+                                value == self.position
+                            };
+                            if valid {
+                                if value > self.acked {
+                                    self.acked = value;
+                                    actions.push(Action::Acked(u64::from(value)));
+                                }
                             } else {
                                 actions.extend(self.fail("unexpected acknowledgement".into()));
                             }
@@ -323,6 +429,8 @@ impl Machine {
                         (Handshake::Send, 5) => {
                             self.skipped += 1;
                             self.state = State::Files;
+                            self.in_data_frame = false;
+                            self.read_pending = false;
                             actions.extend([Action::Skipped, Action::NextFile]);
                         }
                         (Handshake::Send, 14) => actions.push(Action::Send(header(3, value))),
@@ -367,6 +475,9 @@ impl Machine {
                 actions.extend(self.finish_receive());
                 break;
             }
+        }
+        if self.direction == Handshake::Send {
+            self.maybe_request_read(&mut actions);
         }
         actions
     }
@@ -431,6 +542,8 @@ impl Machine {
 
     fn finish(&mut self, cancelled: bool) -> Vec<Action> {
         self.state = State::Over;
+        self.in_data_frame = false;
+        self.read_pending = false;
         vec![Action::Finished {
             received: self.received,
             skipped: self.skipped,

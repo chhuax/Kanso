@@ -8,8 +8,8 @@ ZMODEM 不支持续传。
 协议依据 Chuck Forsberg / Omen Technology 的《The ZMODEM Inter Application File Transfer Protocol》，
 1988-10-14 版，第 7、8、11 章；公开规范副本：
 https://techheap.packetizer.com/communications/modems/zmodem8.html
-`kanso-xfer` 独立实现 CRC16 / CRC32 接收、CRC16 发送和 ZDLE 转义，仅输出动作，不访问文件或网络。
-会话层按 1024 字节读取发送文件；接收按协议子包写入，每个子包最多 8192 字节。
+`kanso-xfer` 独立实现 CRC16 / CRC32 收发和 ZDLE 转义，仅输出动作，不访问文件或网络。
+发送端按对端 `ZRINIT` 能力协商：支持全双工流式传输时以 16 KiB 批量读取并切分为 1024 字节子包、使用 256 KiB 滑动窗口连续发送（`ZCRCG`/`ZCRCQ`/`ZCRCE`），否则退回逐块确认；接收按协议子包写入，每个子包最多 8192 字节。
 
 验证：`cargo test -p kanso-xfer`、`cargo test -p kanso-core --test real_core zmodem`。
 外部互通测试只调用 `sz` / `rz`（或 Homebrew 的 `lsz` / `lrz`）可执行文件，不读取其源码。

@@ -1,37 +1,80 @@
 const ZDLE: u8 = 0x18;
 
-pub(crate) fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for byte in bytes {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
-            crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 };
+const CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    crc
+    table
+};
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb88320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc16_step(crc: u16, byte: u8) -> u16 {
+    (crc << 8) ^ CRC16_TABLE[((crc >> 8) as u8 ^ byte) as usize]
+}
+
+pub(crate) fn crc16(bytes: &[u8]) -> u16 {
+    bytes.iter().fold(0u16, |crc, &byte| crc16_step(crc, byte))
+}
+
+fn crc16_with_end(bytes: &[u8], end: u8) -> u16 {
+    crc16_step(crc16(bytes), end)
+}
+
+fn crc32_step(crc: u32, byte: u8) -> u32 {
+    (crc >> 8) ^ CRC32_TABLE[(crc as u8 ^ byte) as usize]
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
-        }
-    }
-    !crc
+    !bytes.iter().fold(!0u32, |crc, &byte| crc32_step(crc, byte))
+}
+
+fn crc32_with_end(bytes: &[u8], end: u8) -> u32 {
+    let crc = bytes.iter().fold(!0u32, |crc, &byte| crc32_step(crc, byte));
+    !crc32_step(crc, end)
 }
 
 fn escape(bytes: &[u8], output: &mut Vec<u8>) {
-    for byte in bytes {
-        if *byte == 0x7f {
+    for &byte in bytes {
+        if byte == 0x7f {
             output.extend_from_slice(&[ZDLE, b'l']);
-        } else if *byte == 0xff {
+        } else if byte == 0xff {
             output.extend_from_slice(&[ZDLE, b'm']);
         } else if byte & 0x60 == 0 {
             output.extend_from_slice(&[ZDLE, byte ^ 0x40]);
         } else {
-            output.push(*byte);
+            output.push(byte);
         }
     }
 }
@@ -51,13 +94,29 @@ pub(crate) fn header(kind: u8, position: u32) -> Vec<u8> {
     output
 }
 
-pub(crate) fn packet(bytes: &[u8], end: u8) -> Vec<u8> {
-    let mut checked = bytes.to_vec();
-    checked.push(end);
-    let mut output = Vec::new();
-    escape(bytes, &mut output);
+pub(crate) fn append_bin32_header(kind: u8, position: u32, output: &mut Vec<u8>) {
+    let mut body = [0u8; 9];
+    body[0] = kind;
+    body[1..5].copy_from_slice(&position.to_le_bytes());
+    let check = crc32(&body[..5]).to_le_bytes();
+    body[5..9].copy_from_slice(&check);
+    output.extend_from_slice(b"*\x18C");
+    escape(&body, output);
+}
+
+pub(crate) fn append_packet(bytes: &[u8], end: u8, wide: bool, output: &mut Vec<u8>) {
+    escape(bytes, output);
     output.extend_from_slice(&[ZDLE, end]);
-    escape(&crc16(&checked).to_be_bytes(), &mut output);
+    if wide {
+        escape(&crc32_with_end(bytes, end).to_le_bytes(), output);
+    } else {
+        escape(&crc16_with_end(bytes, end).to_be_bytes(), output);
+    }
+}
+
+pub(crate) fn packet(bytes: &[u8], end: u8) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len() + 8);
+    append_packet(bytes, end, false, &mut output);
     output
 }
 
@@ -117,12 +176,10 @@ pub(crate) fn parse(bytes: &mut Vec<u8>, data: Option<bool>) -> Result<Option<Fr
                     };
                     check.push(byte);
                 }
-                let mut checked = body.clone();
-                checked.push(end);
                 let valid = if wide {
-                    check == crc32(&checked).to_le_bytes()
+                    check == crc32_with_end(&body, end).to_le_bytes()
                 } else {
-                    check == crc16(&checked).to_be_bytes()
+                    check == crc16_with_end(&body, end).to_be_bytes()
                 };
                 bytes.drain(..cursor);
                 return if valid {
@@ -343,12 +400,17 @@ impl CancelTail {
 pub struct Sentinel {
     pending: Vec<u8>,
     shown: usize,
+    peer_init: Option<u32>,
     cancelled: Option<CancelTail>,
     #[cfg(test)]
     pub(crate) compactions: usize,
 }
 
 impl Sentinel {
+    /// 取出最近一次识别到的对端 `ZRINIT` 标志字；`ZRQINIT` 握手返回 `None`。
+    pub fn take_peer_init(&mut self) -> Option<u32> {
+        self.peer_init.take()
+    }
     pub(crate) fn cancelled_receive(&mut self, bytes: Vec<u8>, crc: Option<bool>) {
         self.cancelled = Some(CancelTail {
             before_cancel: bytes.len(),
@@ -431,9 +493,10 @@ impl Sentinel {
                 }
                 let mut candidate = pending.to_vec();
                 match parse(&mut candidate, None) {
-                    Ok(Some(Frame::Header(kind @ (0 | 1), _, _))) => {
+                    Ok(Some(Frame::Header(kind @ (0 | 1), value, _))) => {
                         self.pending.clear();
                         self.shown = 0;
+                        self.peer_init = (kind == 1).then_some(value);
                         terminal.extend_from_slice(b"\r\x1b[2K");
                         return Some(if kind == 0 {
                             Handshake::Receive
