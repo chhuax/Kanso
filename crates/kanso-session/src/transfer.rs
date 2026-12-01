@@ -291,6 +291,9 @@ impl TerminalTransfer {
             state.total = None;
             state.protocol = XferProtocol::Zmodem;
             let mut machine = Zmodem::new(direction);
+            if let Some(init) = state.sentinel.take_peer_init() {
+                machine.set_peer_init(init);
+            }
             let actions = machine.start();
             state.machine = Some(Machine::Zmodem(machine));
             self.host.emit(CoreEvent::TransferStarted {
@@ -541,8 +544,10 @@ impl TerminalTransfer {
                         .read_to_end(&mut buffer)
                     {
                         Ok(length) => {
-                            state.done += length as u64;
-                            self.progress(state, length == 0);
+                            if state.protocol != XferProtocol::Zmodem {
+                                state.done += length as u64;
+                                self.progress(state, length == 0);
+                            }
                             state
                                 .machine
                                 .as_mut()
@@ -566,6 +571,11 @@ impl TerminalTransfer {
                         }
                         Err(error) => self.disk_error(state, error, true),
                     }
+                }
+                Action::Acked(bytes) => {
+                    state.done = bytes;
+                    self.progress(state, false);
+                    vec![]
                 }
                 Action::FileDone => {
                     self.progress(state, true);
@@ -984,5 +994,71 @@ mod tests {
         assert!(lock(&host.0).iter().any(|event| matches!(event, CoreEvent::TransferFinished {
             outcome: TransferOutcome::Failed { message: Message::XferStreamWriteFailed { reason: Reason::Other { detail } }, .. }, ..
         } if detail == "connection closed")));
+    }
+
+    #[test]
+    fn zmodem_upload_progress_tracks_acknowledged_bytes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("upload.bin");
+        let payload = vec![0x5au8; 4096];
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let host = Arc::new(Host::default());
+        let transfer = TerminalTransfer::new(SessionId::from_raw(9), host.clone());
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sent_sink = sent.clone();
+        transfer.set_writer(Arc::new(move |bytes| {
+            lock(&sent_sink).extend_from_slice(&bytes);
+            Ok(())
+        }));
+
+        let mut peer = Zmodem::new(Handshake::Receive);
+        for action in peer.start() {
+            if let Action::Send(bytes) = action {
+                transfer.feed(&bytes);
+            }
+        }
+        lock(&host.1).take().unwrap()(PromptResponse::Files(vec![
+            file_path.to_string_lossy().into_owned(),
+        ]));
+        let zfile = std::mem::take(&mut *lock(&sent));
+        assert_eq!(peer.receive(&zfile).len(), 1);
+        for action in peer.accept() {
+            if let Action::Send(bytes) = action {
+                transfer.feed(&bytes);
+            }
+        }
+
+        // 窗口已把全部 4096 字节写出并请求下一块(EOF)，但在对端 ZACK 之前不能报告已完成字节。
+        let progresses = || -> Vec<u64> {
+            lock(&host.0)
+                .iter()
+                .filter_map(|event| match event {
+                    CoreEvent::TransferProgress { done_bytes, .. } => Some(*done_bytes),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(progresses().is_empty());
+
+        // 让对端完整收下子包，拿到对端发出的 ZACK / ZRINIT 喂回发送方。
+        let data = std::mem::take(&mut *lock(&sent));
+        let mut peer_actions: VecDeque<_> = peer.receive(&data).into();
+        let mut ack_bytes = Vec::new();
+        while let Some(action) = peer_actions.pop_front() {
+            let more = match action {
+                Action::Write(_) => peer.written(),
+                Action::Send(bytes) => {
+                    ack_bytes.extend_from_slice(&bytes);
+                    vec![]
+                }
+                _ => vec![],
+            };
+            peer_actions.extend(more);
+        }
+        transfer.feed(&ack_bytes);
+
+        let seen = progresses();
+        assert_eq!(seen.last().copied(), Some(4096));
     }
 }

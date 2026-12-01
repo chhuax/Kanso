@@ -29,6 +29,16 @@ fn program(name: &str) -> Option<PathBuf> {
 }
 
 fn exchange(direction: Handshake, skip_middle: bool, fail_middle: bool) {
+    exchange_with(direction, skip_middle, fail_middle, false, 100_003);
+}
+
+fn exchange_with(
+    direction: Handshake,
+    skip_middle: bool,
+    fail_middle: bool,
+    esc_ctl: bool,
+    size: usize,
+) {
     let Some(program) = program(if direction == Handshake::Receive {
         "sz"
     } else {
@@ -37,7 +47,7 @@ fn exchange(direction: Handshake, skip_middle: bool, fail_middle: bool) {
         return;
     };
     let root = tempfile::tempdir().unwrap();
-    let content: Vec<u8> = (0..100_003).map(|index| index as u8).collect();
+    let content: Vec<u8> = (0..size).map(|index| index as u8).collect();
     let names = ["first.bin", "second.bin", "third.bin"];
     let mut command = Command::new(program);
     command
@@ -56,6 +66,9 @@ fn exchange(direction: Handshake, skip_middle: bool, fail_middle: bool) {
         }
     } else {
         command.arg("-y");
+        if esc_ctl {
+            command.arg("-e");
+        }
     }
     let (mut child, mut input, rx, reader) = connection(command);
     let mut machine = Machine::new(direction);
@@ -96,8 +109,13 @@ fn exchange(direction: Handshake, skip_middle: bool, fail_middle: bool) {
                         machine.accept()
                     }
                 }
-                Action::Read => {
-                    let end = (offset + BLOCK_SIZE).min(content.len());
+                Action::Read | Action::ReadBlock(_) => {
+                    let size = if let Action::ReadBlock(size) = action {
+                        size
+                    } else {
+                        BLOCK_SIZE
+                    };
+                    let end = (offset + size).min(content.len());
                     let actions = machine.read(&content[offset..end]);
                     offset = end;
                     actions
@@ -171,6 +189,13 @@ fn receive_from_real_sz_and_skip_second_file() {
 #[test]
 fn send_to_real_rz() {
     exchange(Handshake::Send, false, false);
+}
+
+#[test]
+fn send_large_and_empty_and_escctl_to_real_rz() {
+    exchange_with(Handshake::Send, false, false, false, 512 * 1024 + 17);
+    exchange_with(Handshake::Send, false, false, true, 512 * 1024 + 17);
+    exchange_with(Handshake::Send, false, false, false, 0);
 }
 
 #[test]
