@@ -55,7 +55,7 @@ pub enum AppCommand {
     CloseTab(SessionId),
     /// 在指定标签所在分屏组内批量关闭（只确认一次）。
     CloseGroup(CloseScope, SessionId),
-    /// 重命名指定标签（侧栏右键菜单或双击标签行）。
+    /// 重命名指定标签（标签右键菜单）。
     RenameTab(SessionId),
     /// 编辑指定标签来源的已保存会话（打开会话编辑对话框）。
     EditSession(SessionId),
