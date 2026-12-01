@@ -726,15 +726,7 @@ impl ShellView {
                     self.open_editor(Some(p), window, cx);
                 }
             }
-            AppCommand::ReconnectTab(id) => match self.ctl.reconnect_session(id, FALLBACK_GRID) {
-                Ok(Some(new)) => {
-                    self.attach_session(new, window, cx);
-                    // 旧标签走完整关闭流程：清终端/文件面板/MCP 引用后再移除标签。
-                    self.close_now(&[id], window, cx);
-                }
-                Ok(None) => {}
-                Err(e) => self.show_notice_str(&core_error_text(&e), cx),
-            },
+            AppCommand::ReconnectTab(id) => self.reconnect_tab(id, window, cx),
             AppCommand::CopyMcpTab(id) => {
                 let reference = format!("tab={}", id.raw());
                 cx.write_to_clipboard(ClipboardItem::new_string(reference));
@@ -1255,6 +1247,24 @@ impl ShellView {
         self.pending_close = Some(req);
         log(&format!("关闭确认：{} 个会话需要确认", c.sessions.len()));
         cx.notify();
+    }
+
+    /// 重新连接已断开的已保存会话标签（未断开或无已保存配置时无动作）。
+    pub(super) fn reconnect_tab(
+        &mut self,
+        id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.ctl.reconnect_session(id, FALLBACK_GRID) {
+            Ok(Some(new)) => {
+                self.attach_session(new, window, cx);
+                // 旧标签走完整关闭流程：清终端/文件面板/MCP 引用后再移除标签。
+                self.close_now(&[id], window, cx);
+            }
+            Ok(None) => {}
+            Err(e) => self.show_notice_str(&core_error_text(&e), cx),
+        }
     }
 
     /// 弹出标签重命名对话框（留空恢复默认标题），结果由 [`Self::on_dialog_result`] 处理。
