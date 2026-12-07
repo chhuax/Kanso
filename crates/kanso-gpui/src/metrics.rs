@@ -60,6 +60,25 @@ pub fn scroll_lines(delta_y_px: f32, cell_h: f32) -> f32 {
     }
 }
 
+/// 拖选到视口上下边缘时自动滚动：边缘带宽（逻辑像素）与每次滚动行数。
+const SELECT_SCROLL_EDGE_PX: f32 = 8.0;
+const SELECT_SCROLL_LINES: f32 = 2.0;
+
+/// 指针是否在网格上下边缘带内。正数向上（看更早内容），负数向下（回最新），0 为不在边缘。
+/// 只做纵向：终端内容超宽软换行，回滚区没有列，横向无需滚动。
+pub fn drag_scroll_lines(y: f32, origin_y: f32, grid_h: f32) -> f32 {
+    if grid_h <= 0.0 {
+        return 0.0;
+    }
+    if y < origin_y + SELECT_SCROLL_EDGE_PX {
+        SELECT_SCROLL_LINES
+    } else if y > origin_y + grid_h - SELECT_SCROLL_EDGE_PX {
+        -SELECT_SCROLL_LINES
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +123,27 @@ mod tests {
         assert_eq!(scroll_lines(-8.0, 16.0), -0.5);
         assert_eq!(scroll_lines(8.0, 0.0), 0.0);
         assert_eq!(scroll_lines(f32::INFINITY, 16.0), 0.0);
+    }
+
+    #[test]
+    fn drag_scroll_lines_picks_vertical_direction() {
+        let (origin_y, h) = (10.0, 200.0);
+        // 中间不滚动；上边缘向上（看更早内容），下边缘向下（回最新）。
+        assert_eq!(drag_scroll_lines(100.0, origin_y, h), 0.0);
+        assert_eq!(
+            drag_scroll_lines(origin_y + SELECT_SCROLL_EDGE_PX / 2.0, origin_y, h),
+            SELECT_SCROLL_LINES
+        );
+        assert_eq!(
+            drag_scroll_lines(origin_y + h - SELECT_SCROLL_EDGE_PX / 2.0, origin_y, h),
+            -SELECT_SCROLL_LINES
+        );
+    }
+
+    #[test]
+    fn drag_scroll_lines_guards_boundary_and_empty_grid() {
+        assert_eq!(drag_scroll_lines(18.0, 10.0, 200.0), 0.0);
+        assert_eq!(drag_scroll_lines(202.0, 10.0, 200.0), 0.0);
+        assert_eq!(drag_scroll_lines(100.0, 10.0, 0.0), 0.0);
     }
 }

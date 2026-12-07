@@ -8,8 +8,8 @@ use std::time::Duration;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, Subscription, UTF16Selection,
-    Window, div, point, prelude::*, px, rgb, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, Subscription, Task,
+    UTF16Selection, Window, div, point, prelude::*, px, rgb, size,
 };
 use kanso_core::{Core, CoreError};
 use kanso_frame::{CommandBlock, Frame};
@@ -29,7 +29,7 @@ use kanso_gpui::app::settings::{
 use kanso_gpui::contrast::ContrastGuard;
 use kanso_gpui::ime::ImeState;
 use kanso_gpui::keys::{KeyAction, KeyInput, classify_key};
-use kanso_gpui::metrics::{cell_at, grid_size, scroll_lines};
+use kanso_gpui::metrics::{cell_at, drag_scroll_lines, grid_size, scroll_lines};
 use kanso_gpui::render::{
     LiveChips, RenderGrid, build_render_grid_for, hyperlink_at, line_texts, logical_screen_text,
 };
@@ -47,6 +47,19 @@ pub(crate) const PAD: f32 = 6.0;
 
 /// 组字被取消后多长时间内的无修饰 Esc 视为“取消组字的那个键”。
 const IME_ESC_GRACE: Duration = Duration::from_millis(100);
+
+/// 拖选到视口上下边缘时自动滚动的周期。
+const SELECT_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 一次拖选的自动滚动状态。`_task` 被 drop 即取消循环。
+struct DragScroll {
+    /// 最近一次真实鼠标位置（视口像素）；滚动期间横向移动仍更新它。
+    pos: Point<Pixels>,
+    mods: gpui::Modifiers,
+    lines: f32,
+    /// 只持有句柄：drop 时取消循环。
+    _task: Task<()>,
+}
 
 /// 字体度量（逻辑像素）。
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +182,8 @@ pub(crate) struct TerminalView {
     hover: Option<LinkHit>,
     hover_cell: Option<(u16, u16)>,
     ctrl_down: bool,
+    /// 拖选到视口边缘时的自动滚动任务（terminal.md §8.1）。
+    drag_scroll: Option<DragScroll>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -242,6 +257,7 @@ impl TerminalView {
             hover: None,
             hover_cell: None,
             ctrl_down: false,
+            drag_scroll: None,
         }
     }
 
@@ -967,7 +983,75 @@ impl TerminalView {
         }
     }
 
+    /// 拖选指针进入 / 离开视口上下边缘时启停自动滚动。横向移动仍由 on_mouse_move 的 Drag
+    /// 更新选区，这里只按 y 决定滚动（terminal.md §8.1）。
+    fn update_drag_scroll(
+        &mut self,
+        pos: Point<Pixels>,
+        mods: &gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let lines = match self.origin {
+            Some(o) => {
+                let grid_h = f32::from(self.size.rows) * self.metrics.cell_h;
+                drag_scroll_lines(f32::from(pos.y), f32::from(o.y), grid_h)
+            }
+            None => 0.0,
+        };
+        if lines == 0.0 {
+            self.drag_scroll = None;
+            return;
+        }
+        if let Some(ds) = self.drag_scroll.as_mut() {
+            ds.pos = pos;
+            ds.mods = *mods;
+            ds.lines = lines;
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SELECT_SCROLL_INTERVAL).await;
+                let again = this
+                    .update(cx, |view, _cx| view.drag_scroll_tick())
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+            }
+        });
+        self.drag_scroll = Some(DragScroll {
+            pos,
+            mods: *mods,
+            lines,
+            _task: task,
+        });
+    }
+
+    /// 每个周期滚动一次，并用最近一次鼠标位置重发 Drag：同一个视口坐标在滚动后落到新行，
+    /// 选区终点自然跟着扩展。Shift 强制走视口滚动，避免拖选途中程序切换鼠标上报后把滚动交给程序。
+    fn drag_scroll_tick(&mut self) -> bool {
+        if !self.left_down || !self.local_select {
+            return false;
+        }
+        let Some(ds) = self.drag_scroll.as_ref() else {
+            return false;
+        };
+        let (pos, mods, lines) = (ds.pos, ds.mods, ds.lines);
+        let at = self.grid_point(pos);
+        let force = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        if let Err(e) = self.core.scroll(self.session, lines, at, force) {
+            log(&format!("拖选自动滚动失败：{e}"));
+        }
+        self.send_mouse(MouseEventKind::Drag, KButton::Left, pos, &mods, 1);
+        true
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 新的按下会结束上一次拖动，自动滚动也必须停下。
+        self.drag_scroll = None;
         self.focus.focus(window);
         match ev.button {
             MouseButton::Left => {
@@ -1055,6 +1139,7 @@ impl TerminalView {
             MouseButton::Left => {
                 if self.left_down {
                     self.left_down = false;
+                    self.drag_scroll = None;
                     self.send_mouse(
                         MouseEventKind::Up,
                         KButton::Left,
@@ -1098,7 +1183,14 @@ impl TerminalView {
                 &ev.modifiers,
                 1,
             );
+            if self.local_select {
+                self.update_drag_scroll(ev.position, &ev.modifiers, cx);
+            } else {
+                self.drag_scroll = None;
+            }
         } else {
+            // 指针不带左键移动说明 Up 丢了，自动滚动必须一起停。
+            self.drag_scroll = None;
             self.update_hover(ev, cx);
             if self.mouse_reporting() && !ev.modifiers.shift {
                 let button = match ev.pressed_button {
