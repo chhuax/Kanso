@@ -29,14 +29,28 @@ struct Relay {
 
 impl Relay {
     fn spawn(dir: &std::path::Path, token: &str) -> Relay {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kanso-mcp"))
-            .env("KANSO_MCP_DIR", dir)
-            .env("KANSO_MCP_TOKEN", token)
+        Relay::spawn_with_env(dir, Some(token))
+    }
+
+    fn spawn_without_env(dir: &std::path::Path) -> Relay {
+        Relay::spawn_with_env(dir, None)
+    }
+
+    fn spawn_with_env(dir: &std::path::Path, token: Option<&str>) -> Relay {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kanso-mcp"));
+        cmd.env("KANSO_MCP_DIR", dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        match token {
+            Some(token) => {
+                cmd.env("KANSO_MCP_TOKEN", token);
+            }
+            None => {
+                cmd.env_remove("KANSO_MCP_TOKEN");
+            }
+        }
+        let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Relay {
@@ -463,15 +477,61 @@ fn wrong_token_is_rejected_through_relay() {
 fn missing_token_is_rejected_through_relay() {
     let dir = tempfile::tempdir().unwrap();
     let (_core, server) = started_server(dir.path());
-    // 空串与不设置 KANSO_MCP_TOKEN 等价：转发程序都发送空令牌。
-    let mut relay = Relay::spawn(dir.path(), "");
-    let resp = relay.initialize();
-    assert!(
-        resp["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Invalid or missing Kanso MCP token")
+    // 移除本机令牌文件，验证环境变量未设置或为空且本机令牌缺失时给出明确报错。
+    std::fs::remove_file(dir.path().join("kanso.token")).unwrap();
+    for mut relay in [
+        Relay::spawn(dir.path(), ""),
+        Relay::spawn_without_env(dir.path()),
+    ] {
+        let resp = relay.initialize();
+        assert_eq!(resp["error"]["data"]["code"], "INVALID_TOKEN");
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("Invalid or missing Kanso MCP token"), "{msg}");
+        assert!(msg.contains("KANSO_MCP_TOKEN"), "{msg}");
+    }
+    server.stop();
+}
+
+#[test]
+fn fallback_reads_local_token_when_env_missing_or_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, server) = started_server(dir.path());
+    core.set_mcp_enabled(true).unwrap();
+    let web = core
+        .profiles()
+        .iter()
+        .find(|p| p.name == "web-01")
+        .unwrap()
+        .id;
+    core.set_mcp_access(web, McpAccess::ReadOnly).unwrap();
+
+    for mut relay in [
+        Relay::spawn_without_env(dir.path()),
+        Relay::spawn(dir.path(), ""),
+    ] {
+        relay.ready();
+        let sessions = relay.list_sessions(2, json!({}));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["name"], "web-01");
+    }
+    server.stop();
+}
+
+#[test]
+fn env_token_overrides_local_token_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, server) = started_server(dir.path());
+    // 本机令牌文件有效，但显式传入错误环境变量时仍优先使用环境变量并被拒绝。
+    let mut wrong_env = Relay::spawn(dir.path(), "wrong-env-token");
+    assert_eq!(
+        wrong_env.initialize()["error"]["data"]["code"],
+        "INVALID_TOKEN"
     );
+
+    // 本机令牌文件过期，但环境变量正确时仍可正常连接。
+    std::fs::write(dir.path().join("kanso.token"), "stale-file-token\n").unwrap();
+    let mut valid_env = Relay::spawn(dir.path(), TOKEN);
+    valid_env.ready();
     server.stop();
 }
 
@@ -492,8 +552,12 @@ fn rotation_revokes_old_connections_and_accepts_new_token() {
 
     let mut current = Relay::spawn(dir.path(), "rotated-token");
     current.ready();
-    assert_eq!(server.clients().len(), 1);
+    // 轮换后本机令牌文件同步更新，零环境变量客户端也可直接使用新令牌连接。
+    let mut fallback = Relay::spawn_without_env(dir.path());
+    fallback.ready();
+    assert_eq!(server.clients().len(), 2);
     server.stop();
+    assert!(!dir.path().join("kanso.token").exists());
 }
 
 #[test]

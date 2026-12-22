@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::hash_map::DefaultHasher;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -11,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_SEM_TIMEOUT, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SEM_TIMEOUT, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -20,7 +22,9 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -44,27 +48,37 @@ pub struct McpPaths {
     pub presence: PathBuf,
     /// 启用 MCP 后监听的 stdio 管道。
     pub socket: PathBuf,
+    /// 本机令牌文件，供未传入 `KANSO_MCP_TOKEN` 时回退读取。
+    pub token: PathBuf,
 }
 
 impl McpPaths {
     /// 按应用 ID 和当前用户 SID 算出两端使用的名字。
     pub fn for_bundle(bundle_id: &str) -> io::Result<Self> {
-        Self::with_scope(bundle_id)
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let token = base.join(bundle_id).join("mcp").join("kanso.token");
+        Self::with_scope(bundle_id, token)
     }
 
-    /// 单独的测试命名空间，不创建目录或访问用户的文件。
+    /// 单独的测试命名空间，不访问用户的正式目录。
     pub fn in_dir(dir: &Path) -> io::Result<Self> {
         let mut hash = DefaultHasher::new();
         dir.hash(&mut hash);
-        Self::with_scope(&format!("test-{:016x}", hash.finish()))
+        Self::with_scope(
+            &format!("test-{:016x}", hash.finish()),
+            dir.join("kanso.token"),
+        )
     }
 
-    fn with_scope(scope: &str) -> io::Result<Self> {
+    fn with_scope(scope: &str, token: PathBuf) -> io::Result<Self> {
         let user = current_sid()?;
         let prefix = format!(r"\\.\pipe\kanso-mcp-{scope}-{user}");
         Ok(Self {
             presence: PathBuf::from(format!("{prefix}-app")),
             socket: PathBuf::from(format!("{prefix}-stdio")),
+            token,
         })
     }
 }
@@ -96,9 +110,8 @@ pub fn wait_for_pipe(name: &Path, timeout_ms: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// 创建当前用户独享的本机管道，`first` 由内核保证是首个实例。
-pub fn create_pipe(name: &Path, first: bool) -> io::Result<OwnedHandle> {
-    let name = wide_path(name);
+/// 构造仅允许当前用户访问的保护型 DACL（不继承父级 ACL），并在回调期间保持描述符存活。
+fn with_user_only_sd<T>(f: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>) -> io::Result<T> {
     // 仅当前用户，包括由同一用户以不同权限运行的进程。不开匿名或 Everyone 权限。
     let user = current_sid()?;
     let sddl: Vec<u16> = format!("D:P(A;;GA;;;{user})")
@@ -123,6 +136,62 @@ pub fn create_pipe(name: &Path, first: bool) -> io::Result<OwnedHandle> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
+    let result = f(&attrs);
+    // SAFETY: descriptor 由 ConvertStringSecurityDescriptorToSecurityDescriptorW 分配，尚未释放。
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+/// 创建仅当前用户可访问的目录（用于存放本机令牌文件）。
+pub(crate) fn create_restricted_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let wide = wide_path(dir);
+    with_user_only_sd(|attrs| {
+        // SAFETY: wide 以 NUL 结尾，attrs 及其描述符在调用期间有效。
+        if unsafe { CreateDirectoryW(wide.as_ptr(), attrs) } != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) && dir.is_dir() {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    })
+}
+
+/// 以 `CREATE_NEW` 创建仅当前用户可访问的文件（保护型 DACL，不继承父目录权限）。
+pub(crate) fn create_restricted_file(path: &Path) -> io::Result<File> {
+    let wide = wide_path(path);
+    with_user_only_sd(|attrs| {
+        // SAFETY: wide 以 NUL 结尾，attrs 及其描述符在调用期间有效。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE,
+                FILE_SHARE_NONE,
+                attrs,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: CreateFileW 成功返回有效且由调用方独占的文件句柄。
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+    })
+}
+
+/// 创建当前用户独享的本机管道，`first` 由内核保证是首个实例。
+pub fn create_pipe(name: &Path, first: bool) -> io::Result<OwnedHandle> {
+    let name = wide_path(name);
     let mode = PIPE_ACCESS_DUPLEX
         | FILE_FLAG_OVERLAPPED
         | if first {
@@ -130,28 +199,27 @@ pub fn create_pipe(name: &Path, first: bool) -> io::Result<OwnedHandle> {
         } else {
             0
         };
-    // SAFETY: name 以 NUL 结尾，attrs 与其描述符在调用期间有效。API 会复制描述符。
-    let handle = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            mode,
-            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            8192,
-            8192,
-            0,
-            &attrs,
-        )
-    };
-    let result = if handle == INVALID_HANDLE_VALUE {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: CreateNamedPipeW 成功，句柄由当前调用方独占。
-        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-    };
-    // SAFETY: descriptor 由 ConvertStringSecurityDescriptorToSecurityDescriptorW 分配，尚未释放。
-    unsafe { LocalFree(descriptor) };
-    result
+    with_user_only_sd(|attrs| {
+        // SAFETY: name 以 NUL 结尾，attrs 与其描述符在调用期间有效。API 会复制描述符。
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                mode,
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                8192,
+                8192,
+                0,
+                attrs,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: CreateNamedPipeW 成功，句柄由当前调用方独占。
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    })
 }
 
 /// App 用客户端进程的用户 SID 校验连接来源，作为管道 DACL 之外的检查。

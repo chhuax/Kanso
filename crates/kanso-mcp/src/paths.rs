@@ -11,12 +11,14 @@ const SUN_PATH_MAX: usize = 103;
 /// 一个 App（按 bundle id 区分）的 MCP 路径。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpPaths {
-    /// 存放锁文件与 socket 的目录，权限应为 0700。
+    /// 存放锁文件、socket 与本机令牌文件的目录，权限应为 0700。
     pub dir: PathBuf,
     /// 单实例锁文件。App 启动时就加锁并一直持有。
     pub lock: PathBuf,
     /// socket 文件。
     pub socket: PathBuf,
+    /// 本机令牌文件（0600），供未传入 `KANSO_MCP_TOKEN` 时回退读取。
+    pub token: PathBuf,
 }
 
 impl McpPaths {
@@ -45,6 +47,7 @@ impl McpPaths {
             dir: dir.to_path_buf(),
             lock: dir.join("kanso.lock"),
             socket,
+            token: dir.join("kanso.token"),
         }
     }
 }
@@ -123,6 +126,10 @@ mod tests {
             p.socket,
             Path::new("/Users/a/Library/Application Support/x/mcp/kanso.sock")
         );
+        assert_eq!(
+            p.token,
+            Path::new("/Users/a/Library/Application Support/x/mcp/kanso.token")
+        );
     }
 
     #[test]
@@ -132,6 +139,7 @@ mod tests {
         assert!(p.socket.ends_with("com.example.app.mcp.sock"));
         assert!(p.socket.as_os_str().len() <= SUN_PATH_MAX);
         assert!(p.lock.starts_with(&long));
+        assert!(p.token.starts_with(&long));
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //!
 //! - Unix 的 `paths`、Windows 的 `windows`：单实例锁与本机通道规则；
 //! - [`hello`]：转发程序连上 socket 后发送的第一行握手；
-//! - [`jsonrpc`]：连不上 App 时回复客户端用的最小 JSON-RPC 处理。
+//! - [`jsonrpc`]：连不上 App 时回复客户端用的最小 JSON-RPC 处理；
+//! - [`token`]：客户端令牌的环境变量读取与本机文件回退规则。
 //!
 //! 这些规则只在这里写一份：转发程序与 `kanso-mcp-server` 都用它，两端不会各自演变到对不上。
 //! 平台部分只依赖 std 与系统 API 绑定，转发程序要小、启动要快。
@@ -11,6 +12,7 @@ pub mod hello;
 pub mod jsonrpc;
 #[cfg(unix)]
 pub mod paths;
+pub mod token;
 #[cfg(windows)]
 pub mod windows;
 

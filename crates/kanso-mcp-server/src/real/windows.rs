@@ -16,12 +16,16 @@ pub(super) type Stream = NamedPipeServer;
 pub(super) fn acquire(
     bundle_id: &str,
     dir: Option<&Path>,
-) -> io::Result<(Option<InstanceGuard>, PathBuf)> {
+) -> io::Result<(Option<InstanceGuard>, PathBuf, PathBuf)> {
     let paths = match dir {
         Some(dir) => McpPaths::in_dir(dir),
         None => McpPaths::for_bundle(bundle_id),
     }?;
-    Ok((windows::take_presence(&paths.presence)?, paths.socket))
+    Ok((
+        windows::take_presence(&paths.presence)?,
+        paths.socket,
+        paths.token,
+    ))
 }
 
 pub(super) struct Listener {
