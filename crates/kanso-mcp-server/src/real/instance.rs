@@ -17,12 +17,12 @@ pub(super) type Stream = tokio::net::UnixStream;
 pub(super) fn acquire(
     bundle_id: &str,
     dir: Option<&Path>,
-) -> io::Result<(Option<InstanceGuard>, PathBuf)> {
+) -> io::Result<(Option<InstanceGuard>, PathBuf, PathBuf)> {
     let paths = match dir {
         Some(dir) => McpPaths::in_dir(dir, bundle_id),
         None => McpPaths::for_bundle(bundle_id)?,
     };
-    Ok((take_lock(&paths)?, paths.socket))
+    Ok((take_lock(&paths)?, paths.socket, paths.token))
 }
 
 /// 创建目录（0700）并对锁文件加排他锁。`Ok(None)` 表示锁已被另一个实例持有。

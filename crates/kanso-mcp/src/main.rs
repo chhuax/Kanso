@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 #[cfg(any(unix, windows))]
 use kanso_mcp::jsonrpc::{
-    self, CODE_MCP_DISABLED, CODE_NOT_RUNNING, MSG_DISABLED as DISABLED,
+    self, CODE_INVALID_TOKEN, CODE_MCP_DISABLED, CODE_NOT_RUNNING, MSG_DISABLED as DISABLED,
     MSG_NOT_RUNNING as NOT_RUNNING, SERVER_ERROR,
 };
 #[cfg(any(unix, windows))]
@@ -75,9 +75,12 @@ mod unix {
     use std::process::ExitCode;
 
     use kanso_mcp::paths::McpPaths;
-    use kanso_mcp::{DIRECT_BUNDLE_ID, TOKEN_ENV, hello};
+    use kanso_mcp::{DIRECT_BUNDLE_ID, hello, token};
 
-    use super::{CODE_MCP_DISABLED, CODE_NOT_RUNNING, DISABLED, NOT_RUNNING, pump, reply_error};
+    use super::{
+        CODE_INVALID_TOKEN, CODE_MCP_DISABLED, CODE_NOT_RUNNING, DISABLED, NOT_RUNNING, pump,
+        reply_error,
+    };
 
     pub fn main() -> ExitCode {
         let paths = match paths() {
@@ -88,7 +91,7 @@ mod unix {
             }
         };
         match UnixStream::connect(&paths.socket) {
-            Ok(stream) => relay(stream),
+            Ok(stream) => relay(stream, &paths.token),
             Err(_) if app_running(&paths.lock) => reply_error(CODE_MCP_DISABLED, DISABLED),
             Err(_) => reply_error(CODE_NOT_RUNNING, NOT_RUNNING),
         }
@@ -105,9 +108,15 @@ mod unix {
         McpPaths::for_bundle(DIRECT_BUNDLE_ID)
     }
 
-    fn relay(mut stream: UnixStream) -> ExitCode {
-        // 令牌缺失也照常连接：由 App 拒绝并回复"令牌无效"，用户能看到明确的原因。
-        let token = std::env::var(TOKEN_ENV).unwrap_or_default();
+    fn relay(mut stream: UnixStream, token_path: &Path) -> ExitCode {
+        let token = match token::resolve_from_env(token_path) {
+            Ok(token) => token,
+            Err(e) => {
+                // 不占用服务端握手连接槽，直接回复客户端明确错误。
+                drop(stream);
+                return reply_error(CODE_INVALID_TOKEN, &e.to_string());
+            }
+        };
         let (tty, tty_dev) = controlling_tty();
         let line = hello::encode(&token, tty.as_deref(), tty_dev);
         if stream.write_all(line.as_bytes()).is_err() {
