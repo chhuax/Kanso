@@ -99,6 +99,7 @@ enum Lock {
     Held {
         _guard: ipc::InstanceGuard,
         socket: PathBuf,
+        token: PathBuf,
     },
     /// 另一个实例持有锁。
     Another,
@@ -121,6 +122,7 @@ struct Running {
     /// 用锁而不是原子量：审计任务在锁内回调，置位返回即保证之后没有回调，见 `audit::notify_changed`。
     audit_quiet: Arc<Mutex<bool>>,
     socket: PathBuf,
+    token: PathBuf,
 }
 
 struct Inner {
@@ -200,11 +202,12 @@ impl RealServer {
 
     fn acquire_lock(&self) -> Lock {
         match ipc::acquire(self.core.bundle_id(), self.dir.as_deref()) {
-            Ok((Some(guard), socket)) => Lock::Held {
+            Ok((Some(guard), socket, token)) => Lock::Held {
                 _guard: guard,
                 socket,
+                token,
             },
-            Ok((None, _)) => Lock::Another,
+            Ok((None, _, _)) => Lock::Another,
             Err(e) => Lock::Failed(format!("cannot prepare mcp directory or lock: {e}")),
         }
     }
@@ -238,8 +241,8 @@ impl RealServer {
                 inner.status = McpServerStatus::Unavailable(McpUnavailable::AnotherInstance);
             }
         }
-        let socket = match &inner.lock {
-            Lock::Held { socket, .. } => socket.clone(),
+        let (socket, token_path) = match &inner.lock {
+            Lock::Held { socket, token, .. } => (socket.clone(), token.clone()),
             Lock::Another => {
                 // 状态本来就是 AnotherInstance，仍按契约回调一次。
                 let status = inner.status.clone();
@@ -264,7 +267,7 @@ impl RealServer {
             );
             return Err(self.fail(&mut inner, detail));
         }
-        match self.launch(&socket, config.token) {
+        match self.launch(&socket, &token_path, config.token) {
             Ok(running) => {
                 let status = McpServerStatus::Running {
                     socket_path: socket.to_string_lossy().into_owned(),
@@ -288,17 +291,29 @@ impl RealServer {
         McpServerError::Failed { detail }
     }
 
-    /// 建运行时、绑定 socket、启动接受连接与审计任务。
-    fn launch(&self, socket: &Path, token: SecretString) -> io::Result<Running> {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("kanso-mcp")
-            .enable_all()
-            .build()?;
-        let listener = {
-            // 监听器必须在运行时上下文中注册其 IO 驱动。
-            let _guard = runtime.enter();
-            ipc::Listener::bind(socket)?
+    /// 建运行时、写本机令牌文件、绑定 socket、启动接受连接与审计任务。
+    fn launch(&self, socket: &Path, token_path: &Path, token: SecretString) -> io::Result<Running> {
+        // 先写令牌文件再监听 socket，避免客户端连上后本机回退文件尚未落盘。
+        kanso_mcp::token::write_file(token_path, token.expose())?;
+        let build_result = (|| -> io::Result<(Runtime, ipc::Listener)> {
+            let runtime = Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("kanso-mcp")
+                .enable_all()
+                .build()?;
+            let listener = {
+                // 监听器必须在运行时上下文中注册其 IO 驱动。
+                let _guard = runtime.enter();
+                ipc::Listener::bind(socket)?
+            };
+            Ok((runtime, listener))
+        })();
+        let (runtime, listener) = match build_result {
+            Ok(pair) => pair,
+            Err(e) => {
+                kanso_mcp::token::remove_file(token_path);
+                return Err(e);
+            }
         };
 
         let shutdown = CancellationToken::new();
@@ -350,6 +365,7 @@ impl RealServer {
             headless,
             audit_quiet,
             socket: socket.to_owned(),
+            token: token_path.to_owned(),
         })
     }
 
@@ -396,6 +412,7 @@ impl RealServer {
             audit,
             headless,
             socket,
+            token,
             ..
         } = running;
         runtime.block_on(async {
@@ -412,6 +429,7 @@ impl RealServer {
         });
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         ipc::cleanup(&socket);
+        kanso_mcp::token::remove_file(&token);
     }
 
     /// 停止后状态回到 `Stopped`。启动失败（`Unavailable(Failed)`）后用户关掉开关时也要回到 `Stopped`，
@@ -429,6 +447,21 @@ impl RealServer {
     }
 
     pub(crate) fn set_token(&self, token: SecretString) {
+        if token.expose().is_empty() {
+            tracing::warn!("ignoring empty mcp token update");
+            return;
+        }
+        // 运行中同步更新本机令牌文件，让未配置环境变量的新连接直接拿到新令牌。
+        let token_path = self
+            .lock()
+            .running
+            .as_ref()
+            .map(|running| running.token.clone());
+        if let Some(path) = token_path
+            && let Err(e) = kanso_mcp::token::write_file(&path, token.expose())
+        {
+            tracing::warn!("failed to update mcp token file: {e}");
+        }
         self.registry.set_token(token);
     }
 

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kanso_mcp::windows::{self, McpPaths, PIPE_EOF};
-use kanso_mcp::{DIRECT_BUNDLE_ID, TOKEN_ENV, hello};
+use kanso_mcp::{DIRECT_BUNDLE_ID, hello, token};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED,
     HANDLE,
@@ -28,7 +28,10 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::core::BOOL;
 
-use super::{CODE_MCP_DISABLED, CODE_NOT_RUNNING, DISABLED, NOT_RUNNING, pump, reply_error};
+use super::{
+    CODE_INVALID_TOKEN, CODE_MCP_DISABLED, CODE_NOT_RUNNING, DISABLED, NOT_RUNNING, pump,
+    reply_error,
+};
 
 pub(super) fn main() -> ExitCode {
     let paths = match paths() {
@@ -39,7 +42,7 @@ pub(super) fn main() -> ExitCode {
         }
     };
     match connect(&paths.socket) {
-        Ok(pipe) => relay(pipe),
+        Ok(pipe) => relay(pipe, &paths.token),
         Err(_) if windows::app_running(&paths.presence) => reply_error(CODE_MCP_DISABLED, DISABLED),
         Err(_) => reply_error(CODE_NOT_RUNNING, NOT_RUNNING),
     }
@@ -79,8 +82,15 @@ fn connect(path: &Path) -> io::Result<File> {
     }
 }
 
-fn relay(pipe: File) -> ExitCode {
-    let hello = hello::encode(&std::env::var(TOKEN_ENV).unwrap_or_default(), None, None);
+fn relay(pipe: File, token_path: &Path) -> ExitCode {
+    let token = match token::resolve_from_env(token_path) {
+        Ok(token) => token,
+        Err(e) => {
+            drop(pipe);
+            return reply_error(CODE_INVALID_TOKEN, &e.to_string());
+        }
+    };
+    let hello = hello::encode(&token, None, None);
     let streams = open_streams(pipe, hello.as_bytes());
     let Ok((mut reader, mut writer)) = streams else {
         return reply_error(CODE_NOT_RUNNING, NOT_RUNNING);
