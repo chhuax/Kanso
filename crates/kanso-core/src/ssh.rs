@@ -349,6 +349,14 @@ impl NeedSlot {
         slot.get_or_insert(need);
     }
 
+    /// 用户已经完成了 keyboard-interactive 这一步；更早记下的其他原因保留。
+    fn clear_keyboard_interactive(&self) {
+        let mut slot = self.need.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot == Some(UserNeed::KeyboardInteractive) {
+            *slot = None;
+        }
+    }
+
     pub(crate) fn get(&self) -> Option<UserNeed> {
         *self.need.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -372,9 +380,11 @@ impl Interaction for NonInteractive {
         let slot = Arc::clone(&self.slot);
         let otp = Arc::clone(&self.otp);
         async move {
+            // 先记下原因：等用户超时的时候这个 future 会被直接丢弃，来不及再记。
+            slot.record(UserNeed::KeyboardInteractive);
             let answers = otp.answer(&round).await;
-            if answers.is_none() {
-                slot.record(UserNeed::KeyboardInteractive);
+            if answers.is_some() {
+                slot.clear_keyboard_interactive();
             }
             answers
         }
@@ -696,6 +706,83 @@ mod tests {
 
     fn request() -> PromptRequest {
         PromptRequest::ZmodemPickFiles
+    }
+
+    /// 一直等不到用户的验证框。
+    struct IgnoredVault;
+    struct IgnoredRequest(
+        std::sync::mpsc::Sender<()>,
+        Mutex<std::sync::mpsc::Receiver<()>>,
+    );
+
+    impl OtpVault for IgnoredVault {
+        fn seal(&self, plain: &SecretString) -> Result<SecretString, kanso_secret::SecretError> {
+            Ok(plain.clone())
+        }
+
+        fn request(&self, _: SecretString, _: Message) -> Box<dyn OtpRequest> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            Box::new(IgnoredRequest(tx, Mutex::new(rx)))
+        }
+    }
+
+    impl OtpRequest for IgnoredRequest {
+        fn wait(&self) -> Result<SecretString, kanso_secret::SecretError> {
+            let _ = self.1.lock().unwrap().recv();
+            Err(kanso_secret::SecretError::AccessDenied)
+        }
+
+        fn cancel(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn code_round() -> KbdRound {
+        KbdRound {
+            endpoint: Endpoint {
+                host: "h".into(),
+                port: 22,
+                via: Vec::new(),
+            },
+            user: "u".into(),
+            name: String::new(),
+            instruction: String::new(),
+            preamble: Vec::new(),
+            questions: vec![kanso_types::prompt::KbdQuestion {
+                text: "Verification code: ".into(),
+                echo: false,
+            }],
+        }
+    }
+
+    fn otp_fill(profile: ProfileId) -> Arc<OtpFill> {
+        let secrets = kanso_secret::MemorySecretStore::new();
+        let key = SecretRef {
+            profile,
+            kind: SecretKind::Otp,
+        };
+        secrets.set(&key, &SecretString::new("sealed")).unwrap();
+        Arc::new(OtpFill {
+            vault: Some(Arc::new(IgnoredVault)),
+            secrets: Arc::new(secrets),
+            hops: vec![profile],
+            client: Some("test".into()),
+            used: Mutex::default(),
+        })
+    }
+
+    /// 超时由 kanso-ssh 丢弃 future 实现；此时仍要报告“需要用户”，不能当成普通登录失败。
+    #[tokio::test]
+    async fn timed_out_system_dialog_still_reports_that_the_user_is_needed() {
+        let slot = Arc::new(NeedSlot::new("test"));
+        let interaction = NonInteractive {
+            slot: Arc::clone(&slot),
+            otp: otp_fill(ProfileId::new()),
+        };
+        let answer = interaction.keyboard_interactive(code_round());
+        let r = tokio::time::timeout(Duration::from_millis(100), answer).await;
+        assert!(r.is_err(), "用户没有确认，应该一直等");
+        assert_eq!(slot.get(), Some(UserNeed::KeyboardInteractive));
     }
 
     #[tokio::test]
