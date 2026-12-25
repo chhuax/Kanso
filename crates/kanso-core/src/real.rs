@@ -49,7 +49,7 @@ use std::time::Duration;
 
 use kanso_frame::Frame;
 use kanso_license::{Entitlement, PurchaseOutcome};
-use kanso_secret::{SecretError, SecretKind, SecretRef, SecretStore};
+use kanso_secret::{OtpVault, SecretError, SecretKind, SecretRef, SecretStore};
 use kanso_session::{
     EnvSnapshot, IdleKeepalive, ManagerConfig, OpenError, OpenRequest, Session, SessionHost,
     SessionManager, SshLaunch,
@@ -82,6 +82,7 @@ use crate::api::{
     CoreConfig, CoreError, DeleteImpact, DirStream, ImportReport, OpenTarget, Result, SearchQuery,
     SearchStatus, SessionInfo, SshConfigImportReport, SshConfigScan, XmodemBlock,
 };
+use crate::otp::OtpKey;
 use crate::platform::{EventSink, Notification, Platform};
 use crate::ssh::{ConnectSpec, CoreSshConnector, HostKeys, NeedSlot, PromptTable, SshEnv};
 use crate::sshconfig_import::{self, SshConfigEnv};
@@ -480,6 +481,7 @@ pub(crate) struct RealCore {
     store: Arc<Mutex<Store>>,
     history: Arc<HistoryRecorder>,
     secrets: Arc<dyn SecretStore>,
+    otp: Option<Arc<dyn OtpVault>>,
     app_version: String,
     /// 提问表：SSH 认证与主机密钥变更的待应答请求。
     prompts: Arc<PromptTable>,
@@ -564,6 +566,7 @@ impl RealCore {
         let secrets = Arc::clone(&platform.secrets);
         let events = Arc::clone(&platform.events);
         let platform_host_keys = platform.host_keys.clone();
+        let otp = platform.otp.clone();
         let app_version = config.app_version.clone();
         let env = base_env.clone().unwrap_or_else(EnvSnapshot::from_current);
         let ssh_env = SshEnv {
@@ -640,6 +643,7 @@ impl RealCore {
             store,
             history,
             secrets,
+            otp,
             app_version,
             prompts,
             events,
@@ -862,6 +866,7 @@ impl RealCore {
     ) -> Result<()> {
         let store = Arc::clone(&self.store);
         let secrets = Arc::clone(&self.secrets);
+        let otp = self.otp.clone();
         self.handle
             .spawn_blocking(move || {
                 // 先确认 Profile 存在，再碰凭据存储（它可能弹授权框）；查库的锁在写凭据前释放。
@@ -874,8 +879,52 @@ impl RealCore {
                 if !exists {
                     return Err(CoreError::NoSuchProfile(profile));
                 }
+                // MFA 密钥先加密再存：凭据存储读取时不需要用户确认，明文放进去等于取消了第二因素。
+                let secret = if kind == SecretKind::Otp {
+                    if OtpKey::parse(secret.expose()).is_none() {
+                        return Err(CoreError::User(Message::OtpKeyInvalid {}));
+                    }
+                    otp.ok_or(CoreError::NotSupported)?
+                        .seal(&secret)
+                        .map_err(secret_err)?
+                } else {
+                    secret
+                };
                 secrets
                     .set(&SecretRef { profile, kind }, &secret)
+                    .map_err(secret_err)
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    pub(crate) fn otp_supported(&self) -> bool {
+        self.otp.is_some()
+    }
+
+    pub(crate) async fn has_otp_key(&self, profile: ProfileId) -> bool {
+        let secrets = Arc::clone(&self.secrets);
+        self.handle
+            .spawn_blocking(move || {
+                let r = SecretRef {
+                    profile,
+                    kind: SecretKind::Otp,
+                };
+                matches!(secrets.get(&r), Ok(Some(_)))
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn remove_otp_key(&self, profile: ProfileId) -> Result<()> {
+        let secrets = Arc::clone(&self.secrets);
+        self.handle
+            .spawn_blocking(move || {
+                secrets
+                    .delete(&SecretRef {
+                        profile,
+                        kind: SecretKind::Otp,
+                    })
                     .map_err(secret_err)
             })
             .await
@@ -1239,6 +1288,7 @@ impl RealCore {
             prompts: Arc::clone(&self.prompts),
             events: Arc::clone(&self.events),
             secrets: Arc::clone(&self.secrets),
+            otp: self.otp.clone(),
             host_keys: self.host_keys()?,
             env: self.ssh_env.clone(),
             chain,

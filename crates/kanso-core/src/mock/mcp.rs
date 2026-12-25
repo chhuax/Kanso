@@ -296,6 +296,7 @@ impl MockCore {
         &self,
         profile: ProfileId,
         mode: ConnectMode,
+        _client: &str,
     ) -> Result<McpConnectOutcome> {
         let mut st = self.lock();
         let target = Self::mcp_target(&st, profile)?;
@@ -342,6 +343,7 @@ impl MockCore {
         profile: ProfileId,
         mode: ConnectMode,
         size: GridSize,
+        _client: &str,
     ) -> Result<McpConnectOutcome> {
         // open_session 自己加锁，这里先在锁内算好目标再放锁；两步之间配置被删除时，
         // open_session 会返回 NoSuchProfile / NoSuchSession，结果仍然正确。

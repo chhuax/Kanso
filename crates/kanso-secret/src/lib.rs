@@ -22,6 +22,9 @@ use kanso_types::secret::SecretString;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_otp;
+mod otp;
 #[cfg(windows)]
 mod windows;
 
@@ -29,6 +32,9 @@ mod windows;
 pub use linux::SecretServiceStore;
 #[cfg(target_os = "macos")]
 pub use macos::KeychainStore;
+#[cfg(target_os = "macos")]
+pub use macos_otp::SecureEnclaveVault;
+pub use otp::{OtpRequest, OtpVault};
 #[cfg(windows)]
 pub use windows::CredentialManagerStore;
 
@@ -49,6 +55,17 @@ pub enum SecretKind {
     Password,
     /// 私钥口令。
     KeyPassphrase,
+    /// MFA 密钥。存进来的是 [`OtpVault::seal`] 加密后的文本。
+    Otp,
+}
+
+impl SecretKind {
+    /// 全部种类，删除会话时逐个清理。
+    pub const ALL: [SecretKind; 3] = [
+        SecretKind::Password,
+        SecretKind::KeyPassphrase,
+        SecretKind::Otp,
+    ];
 }
 
 /// 一条凭据的定位：属于哪个会话配置、是哪一类凭据。
@@ -70,6 +87,7 @@ impl SecretRef {
         let kind = match self.kind {
             SecretKind::Password => "password",
             SecretKind::KeyPassphrase => "key-passphrase",
+            SecretKind::Otp => "otp",
         };
         format!("profile/{}/{}", self.profile, kind)
     }

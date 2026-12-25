@@ -80,6 +80,8 @@ pub(crate) struct StoreInner {
     pub deleted_profiles: Vec<ProfileId>,
     pub deleted_groups: Vec<GroupId>,
     pub credentials: Vec<(ProfileId, SecretKind, String)>,
+    /// 移除过 MFA 密钥的会话。
+    pub removed_otp: Vec<ProfileId>,
     pub mcp_accesses: HashMap<ProfileId, McpAccess>,
     pub fail_save: Option<CoreError>,
     pub fail_credential: bool,
@@ -207,6 +209,11 @@ impl ProfileStore for FakeStore {
         }
         i.credentials
             .push((profile, kind, secret.expose().to_owned()));
+        Ok(())
+    }
+
+    async fn remove_otp_key(&self, profile: ProfileId) -> CoreResult<()> {
+        self.0.borrow_mut().removed_otp.push(profile);
         Ok(())
     }
 }

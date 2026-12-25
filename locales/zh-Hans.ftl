@@ -195,6 +195,15 @@ sshconfig-import-report = 新增 { $added } 个，更新 { $updated } 个，额�
 ## 凭据存储
 
 secret-store-failed = 无法访问凭据存储：{ $detail }
+otp-key-invalid = MFA 密钥无效。请粘贴密钥或 otpauth:// 链接。
+otp-unlock-reason = 用验证码以 { $user } 登录 { $host }
+otp-unlock-reason-mcp = 允许 { $client }（MCP）用验证码以 { $user } 登录 { $host }
+ui-otp-key = MFA 密钥
+ui-otp-key-hint = 密钥或 otpauth:// 链接
+ui-otp-key-saved = 已设置，留空则保持不变
+ui-otp-key-will-remove = 保存后移除
+ui-otp-key-remove = 移除
+ui-otp-key-keep = 撤销
 ui-local-shell = Shell
 ui-shell-default = 系统默认
 ui-shell-custom = 自定义命令

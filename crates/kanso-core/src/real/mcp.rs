@@ -219,8 +219,9 @@ impl RealCore {
         &self,
         profile: ProfileId,
         mode: ConnectMode,
+        client: &str,
     ) -> Result<McpConnectOutcome> {
-        self.mcp_connect_impl(profile, mode).await
+        self.mcp_connect_impl(profile, mode, client).await
     }
 
     pub(crate) async fn mcp_open_session(
@@ -228,8 +229,10 @@ impl RealCore {
         profile: ProfileId,
         mode: ConnectMode,
         size: GridSize,
+        client: &str,
     ) -> Result<McpConnectOutcome> {
-        self.mcp_open_session_impl(profile, mode, size).await
+        self.mcp_open_session_impl(profile, mode, size, client)
+            .await
     }
 
     pub(crate) async fn mcp_exec(

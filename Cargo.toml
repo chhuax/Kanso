@@ -102,6 +102,8 @@ bytes = "1"
 # 仅 kanso-ssh 的测试使用：进程内 agent 的连接流适配、独立计算指纹做对照（MIT / Apache-2.0）。
 futures = { version = "0.3", default-features = false, features = ["std"] }
 sha2 = "0.11"
+# MFA 密钥的 base32 解码（kanso-core；MIT）。
+data-encoding = "2"
 
 # 系统凭据库后端（kanso-secret，仅在对应 target 下引入）。
 # Windows 凭据管理器：直接调 Cred* API（windows-sys，MIT OR Apache-2.0）；

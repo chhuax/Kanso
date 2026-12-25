@@ -229,8 +229,9 @@ impl RealCore {
         &self,
         profile: ProfileId,
         mode: ConnectMode,
+        client: &str,
     ) -> Result<McpConnectOutcome> {
-        let slot = Arc::new(NeedSlot::default());
+        let slot = Arc::new(NeedSlot::new(client));
         let non_interactive =
             matches!(mode, ConnectMode::NonInteractive).then(|| Arc::clone(&slot));
         let (profile_rec, launch) = self.profile_launch(profile, non_interactive)?;
@@ -289,8 +290,9 @@ impl RealCore {
         profile: ProfileId,
         mode: ConnectMode,
         size: GridSize,
+        client: &str,
     ) -> Result<McpConnectOutcome> {
-        let slot = Arc::new(NeedSlot::default());
+        let slot = Arc::new(NeedSlot::new(client));
         let non_interactive =
             matches!(mode, ConnectMode::NonInteractive).then(|| Arc::clone(&slot));
         let (profile_rec, launch) = self.profile_launch(profile, non_interactive)?;

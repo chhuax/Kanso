@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use kanso_license::PurchaseProvider;
-use kanso_secret::{MemorySecretStore, SecretStore};
+use kanso_secret::{MemorySecretStore, OtpVault, SecretStore};
 use kanso_ssh::{HostKeyStore, MemoryHostKeyStore};
 use kanso_types::agent::AgentKind;
 use kanso_types::event::TransferOutcome;
@@ -183,6 +183,8 @@ pub struct Platform {
     pub events: Arc<dyn EventSink>,
     /// 凭据存储。
     pub secrets: Arc<dyn SecretStore>,
+    /// MFA 密钥的保护；`None` 表示本平台不支持自动填写验证码。
+    pub otp: Option<Arc<dyn OtpVault>>,
     /// 主机密钥存储；`None` 表示使用 core 内置的 `~/.ssh/known_hosts` 实现
     /// （Direct / Setapp）。MAS 由宿主或 core 用数据库实现后传入。
     pub host_keys: Option<Arc<dyn HostKeyStore>>,
@@ -203,6 +205,7 @@ impl Platform {
         Platform {
             events,
             secrets: Arc::new(MemorySecretStore::new()),
+            otp: None,
             host_keys: Some(Arc::new(MemoryHostKeyStore::new())),
             file_access: Arc::new(NoopFileAccess),
             notifier: Arc::new(NoopNotifier),

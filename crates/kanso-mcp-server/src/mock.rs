@@ -185,7 +185,7 @@ impl MockServer {
         let client = self.begin_call()?;
         let outcome = self
             .core
-            .mcp_open_session(profile, ConnectMode::NonInteractive, MOCK_GRID)
+            .mcp_open_session(profile, ConnectMode::NonInteractive, MOCK_GRID, "mock")
             .await
             .map_err(|e| McpServerError::Failed {
                 detail: e.to_string(),

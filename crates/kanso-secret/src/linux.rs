@@ -135,7 +135,7 @@ impl SecretStore for SecretServiceStore {
     }
 
     fn delete_all_for(&self, profile: ProfileId) -> Result<(), SecretError> {
-        for kind in [SecretKind::Password, SecretKind::KeyPassphrase] {
+        for kind in SecretKind::ALL {
             self.delete(&SecretRef { profile, kind })?;
         }
         Ok(())

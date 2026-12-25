@@ -15,8 +15,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kanso_secret::{SecretKind, SecretRef, SecretStore};
+use kanso_secret::{OtpRequest, OtpVault, SecretKind, SecretRef, SecretStore};
 use kanso_session::{BoxFuture, SshConnector};
 use kanso_ssh::interaction::{credential_from_response, credential_prompt_request};
 use kanso_ssh::{
@@ -32,6 +33,7 @@ use kanso_types::secret::SecretString;
 use kanso_types::{CoreEvent, Message, ProfileId, PromptId, SessionId};
 
 use crate::mcp::UserNeed;
+use crate::otp::OtpKey;
 use crate::platform::EventSink;
 
 /// 提问期望的应答类型；类型不匹配的应答按 `Cancel` 处理（`respond_prompt` 契约）。
@@ -184,6 +186,101 @@ impl PromptTable {
 pub(crate) struct CoreInteraction {
     pub prompts: Arc<PromptTable>,
     pub session: SessionId,
+    pub otp: Arc<OtpFill>,
+}
+
+/// 一次连接里自动填写验证码所需的状态。
+pub(crate) struct OtpFill {
+    pub vault: Option<Arc<dyn OtpVault>>,
+    pub secrets: Arc<dyn SecretStore>,
+    /// 链上各跳的 Profile，从外到内。
+    pub hops: Vec<ProfileId>,
+    /// 发起连接的 MCP 客户端名称；`None` 表示用户自己打开。
+    pub client: Option<String>,
+    /// 已经自动填过的跳：每跳最多一次，被拒绝就交给用户，避免触发账户锁定。
+    pub used: Mutex<Vec<ProfileId>>,
+}
+
+/// 各 Profile 最近一次用掉的验证码周期。服务器通常拒绝重复使用同一个验证码。
+static LAST_CODE: Mutex<Option<HashMap<ProfileId, u64>>> = Mutex::new(None);
+
+/// 等待用户确认的 future 被丢弃（超时、关闭会话、MCP 取消）时关掉系统验证框。
+struct CancelOnDrop(Arc<dyn OtpRequest>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl OtpFill {
+    /// 会话设置了 MFA 密钥、且这一轮确实在要验证码时，经用户在系统验证框里确认后给出答案。
+    /// 其他情况（没设置、用户拒绝、解密失败）一律返回 `None`，由调用方按没有这个功能处理。
+    async fn answer(&self, round: &KbdRound) -> Option<Vec<String>> {
+        let vault = self.vault.as_ref()?;
+        if !crate::otp::asks_for_code(round) {
+            return None;
+        }
+        // `via` 是这一跳外层的各跳，长度就是它在链上的位置。
+        let profile = *self.hops.get(round.endpoint.via.len())?;
+        {
+            let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+            if used.contains(&profile) {
+                return None;
+            }
+            used.push(profile);
+        }
+        let secrets = Arc::clone(&self.secrets);
+        let secret_ref = SecretRef {
+            profile,
+            kind: SecretKind::Otp,
+        };
+        let sealed = tokio::task::spawn_blocking(move || secrets.get(&secret_ref))
+            .await
+            .ok()?
+            .inspect_err(|e| tracing::warn!(error = %e, "failed to read otp key"))
+            .ok()??;
+        let host = format!("{}:{}", round.endpoint.host, round.endpoint.port);
+        let user = round.user.clone();
+        let reason = match &self.client {
+            Some(client) => Message::OtpUnlockReasonMcp {
+                client: client.clone(),
+                user,
+                host,
+            },
+            None => Message::OtpUnlockReason { user, host },
+        };
+        let guard = CancelOnDrop(Arc::from(vault.request(sealed, reason)));
+        let request = Arc::clone(&guard.0);
+        let key = tokio::task::spawn_blocking(move || request.wait())
+            .await
+            .ok()?
+            .inspect_err(|e| tracing::info!(error = %e, "otp key was not unlocked"))
+            .ok()?;
+        let key = OtpKey::parse(key.expose())?;
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        };
+        let last = LAST_CODE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .get(&profile)
+            .copied();
+        if last == Some(now() / key.period) {
+            let wait = key.period - now() % key.period;
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        let at = now();
+        LAST_CODE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .insert(profile, at / key.period);
+        Some(vec![key.code(at)])
+    }
 }
 
 impl Interaction for CoreInteraction {
@@ -193,7 +290,11 @@ impl Interaction for CoreInteraction {
     ) -> impl Future<Output = Option<Vec<String>>> + Send {
         let prompts = Arc::clone(&self.prompts);
         let session = self.session;
+        let otp = Arc::clone(&self.otp);
         async move {
+            if let Some(answers) = otp.answer(&round).await {
+                return Some(answers);
+            }
             let r = prompts
                 .ask(Some(session), round.into_prompt_request(), Expects::Kbd)
                 .await?;
@@ -224,35 +325,69 @@ impl Interaction for CoreInteraction {
 /// 非交互的 `Interaction` 与主机密钥存储包装在发现需要人参与时写入它；连接失败后由调用方读取，
 /// 有值就报 `NeedsUser(原因)`，没有才按普通连接失败处理。
 /// 只保留**第一个**原因：后面的失败多半是它的连锁反应（例如私钥口令缺失后回退到密码）。
-#[derive(Default)]
-pub(crate) struct NeedSlot(Mutex<Option<UserNeed>>);
+pub(crate) struct NeedSlot {
+    need: Mutex<Option<UserNeed>>,
+    /// 发起连接的 MCP 客户端名称（客户端自报，只用于显示）。
+    pub client: String,
+}
 
 impl NeedSlot {
+    pub(crate) fn new(client: &str) -> NeedSlot {
+        NeedSlot {
+            need: Mutex::default(),
+            // 名称来自外部，会显示在系统验证框里：去掉控制字符并限制长度，不让它伪造整段说明。
+            client: client
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect(),
+        }
+    }
+
     pub(crate) fn record(&self, need: UserNeed) {
-        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.need.lock().unwrap_or_else(|e| e.into_inner());
         slot.get_or_insert(need);
     }
 
+    /// 用户已经完成了 keyboard-interactive 这一步；更早记下的其他原因保留。
+    fn clear_keyboard_interactive(&self) {
+        let mut slot = self.need.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot == Some(UserNeed::KeyboardInteractive) {
+            *slot = None;
+        }
+    }
+
     pub(crate) fn get(&self) -> Option<UserNeed> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.need.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 /// 非交互的 `Interaction`：任何需要用户输入的场合都**立即**返回 `None`（按取消处理）并记下原因。
+/// 唯一的例外是设置了 MFA 密钥的会话：由用户在系统验证框里确认后自动填写验证码。
 ///
 /// 刻意不碰提问表：不登记提问、不发 `CoreEvent::Prompt`，MCP 不能让界面弹出任何对话框
 /// （spec/mcp.md §2.4），也不能与用户同时打开同一会话时的提问混在一起。
 pub(crate) struct NonInteractive {
     pub slot: Arc<NeedSlot>,
+    pub otp: Arc<OtpFill>,
 }
 
 impl Interaction for NonInteractive {
     fn keyboard_interactive(
         &self,
-        _round: KbdRound,
+        round: KbdRound,
     ) -> impl Future<Output = Option<Vec<String>>> + Send {
-        self.slot.record(UserNeed::KeyboardInteractive);
-        std::future::ready(None)
+        let slot = Arc::clone(&self.slot);
+        let otp = Arc::clone(&self.otp);
+        async move {
+            // 先记下原因：等用户超时的时候这个 future 会被直接丢弃，来不及再记。
+            slot.record(UserNeed::KeyboardInteractive);
+            let answers = otp.answer(&round).await;
+            if answers.is_some() {
+                slot.clear_keyboard_interactive();
+            }
+            answers
+        }
     }
 
     fn credential(
@@ -347,6 +482,7 @@ pub(crate) struct CoreSshConnector {
     pub prompts: Arc<PromptTable>,
     pub events: Arc<dyn EventSink>,
     pub secrets: Arc<dyn SecretStore>,
+    pub otp: Option<Arc<dyn OtpVault>>,
     pub host_keys: HostKeys,
     pub env: SshEnv,
     /// 从外到内的各跳，最后一个是目标；无跳板时只有目标一项。
@@ -424,6 +560,7 @@ impl SshConnector for CoreSshConnector {
             prompts: Arc::clone(&self.prompts),
             events: Arc::clone(&self.events),
             secrets: Arc::clone(&self.secrets),
+            otp: self.otp.clone(),
             host_keys: self.host_keys.clone(),
             env: self.env.clone(),
             chain: self.chain.clone(),
@@ -470,10 +607,18 @@ impl SshConnector for CoreSshConnector {
                     },
                 });
             }
+            let otp = Arc::new(OtpFill {
+                vault: me.otp.clone(),
+                secrets: Arc::clone(&me.secrets),
+                hops: me.chain.iter().map(|s| s.profile).collect(),
+                client: me.non_interactive.as_ref().map(|s| s.client.clone()),
+                used: Mutex::default(),
+            });
             let chained = match &me.non_interactive {
                 Some(slot) => {
                     let interaction = NonInteractive {
                         slot: Arc::clone(slot),
+                        otp,
                     };
                     connect_chain(hops, &interaction).await?
                 }
@@ -481,6 +626,7 @@ impl SshConnector for CoreSshConnector {
                     let interaction = CoreInteraction {
                         prompts: Arc::clone(&me.prompts),
                         session,
+                        otp,
                     };
                     connect_chain(hops, &interaction).await?
                 }
@@ -560,6 +706,83 @@ mod tests {
 
     fn request() -> PromptRequest {
         PromptRequest::ZmodemPickFiles
+    }
+
+    /// 一直等不到用户的验证框。
+    struct IgnoredVault;
+    struct IgnoredRequest(
+        std::sync::mpsc::Sender<()>,
+        Mutex<std::sync::mpsc::Receiver<()>>,
+    );
+
+    impl OtpVault for IgnoredVault {
+        fn seal(&self, plain: &SecretString) -> Result<SecretString, kanso_secret::SecretError> {
+            Ok(plain.clone())
+        }
+
+        fn request(&self, _: SecretString, _: Message) -> Box<dyn OtpRequest> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            Box::new(IgnoredRequest(tx, Mutex::new(rx)))
+        }
+    }
+
+    impl OtpRequest for IgnoredRequest {
+        fn wait(&self) -> Result<SecretString, kanso_secret::SecretError> {
+            let _ = self.1.lock().unwrap().recv();
+            Err(kanso_secret::SecretError::AccessDenied)
+        }
+
+        fn cancel(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn code_round() -> KbdRound {
+        KbdRound {
+            endpoint: Endpoint {
+                host: "h".into(),
+                port: 22,
+                via: Vec::new(),
+            },
+            user: "u".into(),
+            name: String::new(),
+            instruction: String::new(),
+            preamble: Vec::new(),
+            questions: vec![kanso_types::prompt::KbdQuestion {
+                text: "Verification code: ".into(),
+                echo: false,
+            }],
+        }
+    }
+
+    fn otp_fill(profile: ProfileId) -> Arc<OtpFill> {
+        let secrets = kanso_secret::MemorySecretStore::new();
+        let key = SecretRef {
+            profile,
+            kind: SecretKind::Otp,
+        };
+        secrets.set(&key, &SecretString::new("sealed")).unwrap();
+        Arc::new(OtpFill {
+            vault: Some(Arc::new(IgnoredVault)),
+            secrets: Arc::new(secrets),
+            hops: vec![profile],
+            client: Some("test".into()),
+            used: Mutex::default(),
+        })
+    }
+
+    /// 超时由 kanso-ssh 丢弃 future 实现；此时仍要报告“需要用户”，不能当成普通登录失败。
+    #[tokio::test]
+    async fn timed_out_system_dialog_still_reports_that_the_user_is_needed() {
+        let slot = Arc::new(NeedSlot::new("test"));
+        let interaction = NonInteractive {
+            slot: Arc::clone(&slot),
+            otp: otp_fill(ProfileId::new()),
+        };
+        let answer = interaction.keyboard_interactive(code_round());
+        let r = tokio::time::timeout(Duration::from_millis(100), answer).await;
+        assert!(r.is_err(), "用户没有确认，应该一直等");
+        assert_eq!(slot.get(), Some(UserNeed::KeyboardInteractive));
     }
 
     #[tokio::test]

@@ -212,7 +212,7 @@ impl TextInput {
     }
 
     /// 占位文字。
-    pub(super) fn set_placeholder(&mut self, text: super::WidgetText, cx: &mut Context<Self>) {
+    pub(crate) fn set_placeholder(&mut self, text: super::WidgetText, cx: &mut Context<Self>) {
         self.placeholder = text;
         cx.notify();
     }

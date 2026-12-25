@@ -569,9 +569,24 @@ impl MockCore {
         if !st.profiles.iter().any(|p| p.id == profile) {
             return Err(CoreError::NoSuchProfile(profile));
         }
+        if kind == SecretKind::Otp {
+            return Err(CoreError::NotSupported);
+        }
         self.secrets
             .set(&SecretRef { profile, kind }, &secret)
             .map_err(secret_err)
+    }
+
+    pub(crate) fn otp_supported(&self) -> bool {
+        false
+    }
+
+    pub(crate) async fn has_otp_key(&self, _profile: ProfileId) -> bool {
+        false
+    }
+
+    pub(crate) async fn remove_otp_key(&self, _profile: ProfileId) -> Result<()> {
+        Ok(())
     }
 
     pub(crate) fn clear_history(&self) -> Result<()> {

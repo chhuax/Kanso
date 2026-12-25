@@ -851,7 +851,8 @@ impl KansoHandler {
         } else {
             ConnectMode::ReuseOnly
         };
-        match self.shared.headless.acquire(profile, mode).await {
+        let client = self.shared.registry.client_name(self.client_id);
+        match self.shared.headless.acquire(profile, mode, &client).await {
             Ok(Acquired::Lease(lease)) => Ok(lease),
             Ok(Acquired::NotConnected) => Err(remote::not_connected()),
             Ok(Acquired::NeedsUser(need)) => Err(remote::needs_user(need)),
@@ -1373,11 +1374,13 @@ impl KansoHandler {
             let mut policy = policy;
             let profile = resolved.profile.id;
             let core = self.shared.core.clone();
+            let client = self.shared.registry.client_name(self.client_id);
             let fut = core.mcp_open_session(
                 profile,
                 ConnectMode::NonInteractive,
                 // 宿主摆放标签后会按实际大小调整。
                 GridSize { cols: 80, rows: 24 },
+                &client,
             );
             let outcome = self
                 .interruptible(
