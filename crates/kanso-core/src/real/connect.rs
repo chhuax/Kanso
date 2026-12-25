@@ -8,7 +8,7 @@
 //!   core 立即关闭这些借用会话，连接随之断开。
 //! - **自建**（`false`）：MCP 自己新建的连接（或共享自建连接的会话）。不受上面的释放影响，
 //!   由 `kanso-mcp-server` 按 5 分钟空闲关闭。
-//! - **可复用连接**：按 Profile 找，取 `Connection::id` 最大（最近建立）且仍存活的那条。
+//! - **可复用连接**：按连接目标（`SshLaunch::target_key`）找，不要求是同一个 Profile，取 `Connection::id` 最大（最近建立）且仍存活的那条。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -152,43 +152,32 @@ impl RealCore {
         );
     }
 
-    /// 某 Profile 下仍存活的 SSH / 纯 SFTP 会话（含无界面）及其连接，附带是否无界面与是否自建。
-    fn live_connections(&self, profile: ProfileId) -> Vec<(kanso_ssh::Connection, bool, bool)> {
+    /// 到某个目标仍存活的 SSH / 纯 SFTP 会话（含无界面）的连接，附带是否自建。
+    fn live_connections(&self, target_key: &str) -> Vec<(kanso_ssh::Connection, bool)> {
         let table = lock(&self.headless).clone();
         self.sessions
             .all_sessions()
             .into_iter()
-            .filter(|s| matches!(s, Session::Ssh(_)))
-            .filter(|s| self.profile_of(s.id()).is_some_and(|(p, _)| p == profile))
+            .filter(|s| matches!(s, Session::Ssh(s) if s.launch().target_key == target_key))
             .filter_map(|s| {
                 // 连接引用只在这里短暂克隆，用完即放。
                 let conn = s.connection().filter(|c| !c.is_closed())?;
-                let headless = s.is_headless();
-                let self_built = headless && table.get(&s.id()) == Some(&false);
-                Some((conn, headless, self_built))
+                let self_built = s.is_headless() && table.get(&s.id()) == Some(&false);
+                Some((conn, self_built))
             })
             .collect()
     }
 
     /// 可复用的连接：取最近建立（`Connection::id` 最大）且存活的那条。
     /// 返回值的 `bool` 为 `borrowed`：这条连接上没有自建的无界面会话，即它是用户建立的。
-    fn find_reusable(&self, profile: ProfileId) -> Option<(kanso_ssh::Connection, bool)> {
-        let live = self.live_connections(profile);
-        let (conn, _, _) = live.iter().max_by_key(|(c, _, _)| c.id())?;
+    pub(crate) fn find_reusable(&self, target_key: &str) -> Option<(kanso_ssh::Connection, bool)> {
+        let live = self.live_connections(target_key);
+        let (conn, _) = live.iter().max_by_key(|(c, _)| c.id())?;
         let conn = conn.clone();
         let borrowed = !live
             .iter()
-            .any(|(c, _, self_built)| *self_built && c.id() == conn.id());
+            .any(|(c, self_built)| *self_built && c.id() == conn.id());
         Some((conn, borrowed))
-    }
-
-    /// 这个 Profile 上 MCP 自建且存活的连接（最近建立的那条）。用户打开会话时用它做共享。
-    pub(crate) fn find_self_built(&self, profile: ProfileId) -> Option<kanso_ssh::Connection> {
-        self.live_connections(profile)
-            .into_iter()
-            .filter(|(_, _, self_built)| *self_built)
-            .map(|(c, _, _)| c)
-            .max_by_key(kanso_ssh::Connection::id)
     }
 
     /// 开一个无界面会话并登记 Profile 与借用标记。
@@ -250,7 +239,7 @@ impl RealCore {
         };
         let name = profile_rec.name;
 
-        if let Some((connection, borrowed)) = self.find_reusable(profile) {
+        if let Some((connection, borrowed)) = self.find_reusable(&launch.target_key) {
             let connection_id = connection.id();
             let session = self.open_headless(
                 profile,
@@ -321,10 +310,17 @@ impl RealCore {
             lock(&self.profile_sessions).insert(id, (profile, name.clone()));
         };
 
-        if let Some((connection, borrowed)) = self.find_reusable(profile) {
+        if let Some((connection, borrowed)) = self.find_reusable(&launch.target_key) {
             let session = self
                 .sessions
-                .open(OpenRequest::SshShared { launch, connection }, size)
+                .open(
+                    OpenRequest::SshShared {
+                        launch,
+                        connection,
+                        fall_back: false,
+                    },
+                    size,
+                )
                 .map_err(open_error)?;
             register(session);
             return Ok(McpConnectOutcome::Connected { session, borrowed });

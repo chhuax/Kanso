@@ -118,6 +118,8 @@ pub struct SshLaunch {
     pub sftp_only: bool,
     /// 空闲保活（按 session 配置）；`None` 表示不启用。仅终端会话会真正启动定时器。
     pub idle_keepalive: Option<IdleKeepalive>,
+    /// 连接目标的标识，由 core 生成；两个会话相等才可以共享连接（ssh.md §6）。
+    pub target_key: String,
 }
 
 impl SshLaunch {
@@ -138,7 +140,14 @@ impl SshLaunch {
             connector,
             sftp_only: false,
             idle_keepalive: None,
+            target_key: String::new(),
         }
+    }
+
+    /// 设置连接目标的标识。
+    pub fn target_key(mut self, key: String) -> SshLaunch {
+        self.target_key = key;
+        self
     }
 
     /// 改成纯 SFTP 会话（不开 shell）。
@@ -173,6 +182,8 @@ pub(crate) enum Source {
     Connect,
     /// 复用另一个会话的已认证连接；`None` 表示源会话已经没有可用连接。
     Shared(Option<Connection>),
+    /// 优先复用这条连接；它已断开或服务器拒绝再开通道时，改为新建连接。
+    PreferShared(Connection),
 }
 
 /// 写任务的指令。
@@ -1079,8 +1090,9 @@ fn teardown(shared: &Arc<Shared>, runtime: &Handle) {
 
 /// 主任务：连接 → 开 shell → 读循环 → 结束流程。
 async fn run(shared: Arc<Shared>, launch: SshLaunch, source: Source) {
-    let connection = match source {
-        Source::Shared(Some(c)) => c,
+    let fall_back = matches!(source, Source::PreferShared(_));
+    let mut connection = match source {
+        Source::Shared(Some(c)) | Source::PreferShared(c) => c,
         Source::Shared(None) => {
             // 源会话已经结束或还没连上：不偷偷重连（ssh.md §6）。
             let err = SshError::SharedConnectionClosed {
@@ -1109,7 +1121,26 @@ async fn run(shared: Arc<Shared>, launch: SshLaunch, source: Source) {
         rows: size.rows,
         lang: launch.locale.clone(),
     };
-    let shell = match connection.open_shell(pty).await {
+    let mut opened = connection.open_shell(pty.clone()).await;
+    if fall_back
+        && matches!(
+            opened,
+            Err(SshError::ChannelFailed { .. } | SshError::SharedConnectionClosed { .. })
+        )
+    {
+        // 常见原因是服务器限制了单条连接的会话数（OpenSSH 的 MaxSessions）。
+        // 先放开共享的连接：重新认证可能要等用户很久，不能拖着它不断开。
+        drop(connection);
+        connection = match connect_with_retry(&shared, &launch).await {
+            Some(c) => c,
+            None => return,
+        };
+        shared
+            .connection_id
+            .store(connection.id(), Ordering::Release);
+        opened = connection.open_shell(pty).await;
+    }
+    let shell = match opened {
         Ok(s) => s,
         Err(e) => {
             shared.finish(CloseReason::Error(e.to_message()));
