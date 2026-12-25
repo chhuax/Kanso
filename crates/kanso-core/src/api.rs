@@ -710,6 +710,8 @@ impl Core {
     ///   同步方法会卡住调用线程（例如主线程）。真实实现在 `spawn_blocking` 线程里访问凭据存储。
     /// - 出错：Profile 不存在返回 `NoSuchProfile`；存储失败返回 `User(SecretStoreFailed)`。
     /// - 明文只经 [`SecretString`] 传入，不会写入日志或数据库（store-import.md §2）。
+    /// - `SecretKind::Otp` 传入密钥或 `otpauth://` 链接，加密后保存；无法识别返回 `User(OtpKeyInvalid)`，
+    ///   平台不支持返回 `NotSupported`。
     /// - 实现：T8。
     pub async fn set_credential(
         &self,
@@ -718,6 +720,21 @@ impl Core {
         secret: SecretString,
     ) -> Result<()> {
         dispatch_async!(self, set_credential(profile, kind, secret))
+    }
+
+    /// 本机能否保存 MFA 密钥并自动填写验证码。线程：任意。阻塞：同步，极短。
+    pub fn otp_supported(&self) -> bool {
+        dispatch!(self, otp_supported())
+    }
+
+    /// 某个 Profile 是否已保存 MFA 密钥；读取失败按没有处理。`async` 的原因同 [`Core::set_credential`]。
+    pub async fn has_otp_key(&self, profile: ProfileId) -> bool {
+        dispatch_async!(self, has_otp_key(profile))
+    }
+
+    /// 移除某个 Profile 的 MFA 密钥；没有保存过视为成功。
+    pub async fn remove_otp_key(&self, profile: ProfileId) -> Result<()> {
+        dispatch_async!(self, remove_otp_key(profile))
     }
 
     /// 清除命令历史。
@@ -1532,6 +1549,8 @@ impl Core {
     /// - 复用：同一配置有多条存活的已认证连接时取最近建立的那条；复用用户的连接为借用，
     ///   用户关闭该连接上最后一个标签时 core 关闭这个无界面会话（spec/mcp.md §2.4）。
     /// - `NonInteractive` 新建连接时不发 `Prompt`；需要人参与即放弃并返回 `NeedsUser`。
+    ///   例外：会话设置了 MFA 密钥时，弹出系统验证框，用户确认后自动填写验证码。
+    /// - `client`：MCP 客户端自报的名称，显示在验证框里。
     /// - 自建连接的 5 分钟空闲释放由调用方负责：到期调用 [`Core::close_session`]。
     /// - 线程：任意。阻塞：异步，新建连接时包含握手与认证。
     /// - 出错：配置不存在返回 `NoSuchProfile`；本地配置返回 `NotSupported`；
@@ -1541,8 +1560,9 @@ impl Core {
         &self,
         profile: ProfileId,
         mode: ConnectMode,
+        client: &str,
     ) -> Result<McpConnectOutcome> {
-        dispatch_async!(self, mcp_connect(profile, mode))
+        dispatch_async!(self, mcp_connect(profile, mode, client))
     }
 
     /// 打开一个可见标签（`kanso_open_tab`），等连接建立或失败后返回。
@@ -1556,8 +1576,9 @@ impl Core {
         profile: ProfileId,
         mode: ConnectMode,
         size: GridSize,
+        client: &str,
     ) -> Result<McpConnectOutcome> {
-        dispatch_async!(self, mcp_open_session(profile, mode, size))
+        dispatch_async!(self, mcp_open_session(profile, mode, size, client))
     }
 
     /// 在会话所在的 SSH 连接上开 exec 通道执行一条命令（`kanso_exec`），不请求 PTY。

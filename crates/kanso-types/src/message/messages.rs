@@ -312,6 +312,18 @@ messages! {
     UiPrivateKey = "ui-private-key" {},
     /// GPUI 会话页面：私钥口令。
     UiKeyPassphrase = "ui-key-passphrase" {},
+    /// GPUI 会话页面：MFA 密钥。
+    UiOtpKey = "ui-otp-key" {},
+    /// GPUI 会话页面：MFA 密钥输入框的提示。
+    UiOtpKeyHint = "ui-otp-key-hint" {},
+    /// GPUI 会话页面：MFA 密钥已设置。
+    UiOtpKeySaved = "ui-otp-key-saved" {},
+    /// GPUI 会话页面：保存后会移除 MFA 密钥。
+    UiOtpKeyWillRemove = "ui-otp-key-will-remove" {},
+    /// GPUI 会话页面：移除 MFA 密钥。
+    UiOtpKeyRemove = "ui-otp-key-remove" {},
+    /// GPUI 会话页面：撤销移除 MFA 密钥。
+    UiOtpKeyKeep = "ui-otp-key-keep" {},
     /// GPUI 会话页面：跳板机。
     UiJumpHost = "ui-jump-host" {},
     /// GPUI 会话页面：编码。
@@ -1267,6 +1279,12 @@ messages! {
     // ---- secret ----
     /// 凭据存储读写失败，`detail` 为英文技术细节。
     SecretStoreFailed = "secret-store-failed" { detail: String },
+    /// 填写的 MFA 密钥无法识别。
+    OtpKeyInvalid = "otp-key-invalid" {},
+    /// 系统验证框里的说明：用户自己登录时自动填写验证码。接在系统的“某应用正在尝试”之后。
+    OtpUnlockReason = "otp-unlock-reason" { user: String, host: String },
+    /// 系统验证框里的说明：AI 工具通过 MCP 发起的登录。
+    OtpUnlockReasonMcp = "otp-unlock-reason-mcp" { client: String, user: String, host: String },
 
     // ---- Git 改动面板（gpui） ----
     /// Git 改动面板界面文字：改动

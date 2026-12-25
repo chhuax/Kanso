@@ -551,6 +551,8 @@ pub enum EditorField {
     KeyPath,
     /// 私钥口令。
     KeyPassphrase,
+    /// MFA 密钥。
+    OtpKey,
     /// 跳板机。
     Jump,
     /// ProxyCommand。
@@ -631,6 +633,8 @@ pub struct EditorOptions {
     pub supports_proxy_command: bool,
     /// 当前构建支持 MCP 服务，允许管理已保存会话的授权。
     pub supports_mcp: bool,
+    /// 本机能保存 MFA 密钥并自动填写验证码。
+    pub supports_otp: bool,
 }
 
 impl Default for EditorOptions {
@@ -638,6 +642,7 @@ impl Default for EditorOptions {
         EditorOptions {
             supports_proxy_command: cfg!(feature = "direct"),
             supports_mcp: false,
+            supports_otp: false,
         }
     }
 }
@@ -684,6 +689,10 @@ pub struct SessionEditor<S: ProfileStore> {
     pub key_path: String,
     /// 新填写的私钥口令；规则同 `password`。
     pub key_passphrase: String,
+    /// 新填写的 MFA 密钥或 `otpauth://` 链接；规则同 `password`。
+    pub otp_key: String,
+    /// 保存时移除已有的 MFA 密钥；填写了新密钥时以新密钥为准。
+    pub remove_otp: bool,
     /// 跳板机（已保存的 SSH 会话）。
     pub jump: Option<ProfileId>,
     /// ProxyCommand。
@@ -759,6 +768,8 @@ impl<S: ProfileStore> SessionEditor<S> {
             password: String::new(),
             key_path: String::new(),
             key_passphrase: String::new(),
+            otp_key: String::new(),
+            remove_otp: false,
             jump: None,
             proxy_command: String::new(),
             encoding: String::new(),
@@ -903,6 +914,7 @@ impl<S: ProfileStore> SessionEditor<S> {
             Host | Port | User | Auth | Jump => self.is_ssh_like(),
             Password => self.is_ssh_like() && self.auth == AuthMethod::Password,
             KeyPath | KeyPassphrase => self.is_ssh_like() && self.auth == AuthMethod::PrivateKey,
+            OtpKey => self.is_ssh_like() && self.options.supports_otp,
             ProxyCommand => self.is_ssh_like() && self.options.supports_proxy_command,
             Encoding | Locale => self.kind != SessionKind::Sftp,
             // 协议层三项 SSH / SFTP 都显示；空闲三项只有 SSH（SFTP 没有 shell channel）。
@@ -1037,21 +1049,7 @@ impl<S: ProfileStore> SessionEditor<S> {
         } else {
             None
         };
-        let credential = if !self.is_ssh_like() {
-            None
-        } else if self.auth == AuthMethod::Password && !self.password.is_empty() {
-            Some((SecretKind::Password, self.password.clone()))
-        } else if self.auth == AuthMethod::PrivateKey && !self.key_passphrase.is_empty() {
-            Some((SecretKind::KeyPassphrase, self.key_passphrase.clone()))
-        } else {
-            None
-        };
-        if let Some((kind, secret)) = credential
-            && let Err(e) = self
-                .store
-                .set_credential(self.profile_id, kind, SecretString::new(secret))
-                .await
-        {
+        if let Err(e) = self.save_credentials().await {
             self.error = Some(EditorError::Credential {
                 error: e,
                 mcp_access: mcp_error.map(Box::new),
@@ -1060,11 +1058,38 @@ impl<S: ProfileStore> SessionEditor<S> {
         }
         self.password.clear();
         self.key_passphrase.clear();
+        self.otp_key.clear();
+        self.remove_otp = false;
         if let Some(e) = mcp_error {
             self.error = Some(EditorError::McpAccess(e));
             return SaveOutcome::SavedButMcpAccessFailed;
         }
         SaveOutcome::Saved
+    }
+
+    async fn save_credentials(&self) -> CoreResult<()> {
+        if !self.is_ssh_like() {
+            return Ok(());
+        }
+        let (id, set) = (self.profile_id, |kind, text: &str| {
+            self.store
+                .set_credential(self.profile_id, kind, SecretString::new(text))
+        });
+        if self.auth == AuthMethod::Password && !self.password.is_empty() {
+            set(SecretKind::Password, &self.password).await?;
+        } else if self.auth == AuthMethod::PrivateKey && !self.key_passphrase.is_empty() {
+            set(SecretKind::KeyPassphrase, &self.key_passphrase).await?;
+        }
+        if !self.options.supports_otp {
+            return Ok(());
+        }
+        if !self.otp_key.trim().is_empty() {
+            set(SecretKind::Otp, &self.otp_key).await
+        } else if self.remove_otp {
+            self.store.remove_otp_key(id).await
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1079,6 +1104,44 @@ mod tests {
             .iter()
             .map(|p| p.name.clone())
             .collect()
+    }
+
+    // ---- MFA 密钥 ----
+
+    #[test]
+    fn otp_key_is_saved_replaced_and_removed() {
+        let p = ssh_profile("bastion", "bastion.example.com", "ops");
+        let id = p.id;
+        let store = FakeStore::with(vec![p.clone()], vec![]);
+        let options = EditorOptions {
+            supports_otp: true,
+            ..EditorOptions::default()
+        };
+        let mut e = SessionEditor::editing(store.clone(), options, p.clone());
+        assert!(e.is_visible(EditorField::OtpKey));
+
+        // 什么都没填：不碰已保存的密钥。
+        assert_eq!(block_on(e.save()), SaveOutcome::Saved);
+        assert!(store.0.borrow().credentials.is_empty());
+        assert!(store.0.borrow().removed_otp.is_empty());
+
+        // 填了新密钥又点过移除：以新密钥为准。
+        e.otp_key = "JBSWY3DPEHPK3PXP".into();
+        e.remove_otp = true;
+        assert_eq!(block_on(e.save()), SaveOutcome::Saved);
+        assert_eq!(
+            store.0.borrow().credentials,
+            [(id, SecretKind::Otp, "JBSWY3DPEHPK3PXP".to_owned())]
+        );
+        assert!(store.0.borrow().removed_otp.is_empty());
+        assert!(e.otp_key.is_empty() && !e.remove_otp, "保存后清空明文");
+
+        e.remove_otp = true;
+        assert_eq!(block_on(e.save()), SaveOutcome::Saved);
+        assert_eq!(store.0.borrow().removed_otp, [id]);
+
+        let plain = SessionEditor::editing(store, EditorOptions::default(), p);
+        assert!(!plain.is_visible(EditorField::OtpKey), "平台不支持时不显示");
     }
 
     // ---- 排序与匹配 ----
@@ -1345,6 +1408,7 @@ mod tests {
         EditorOptions {
             supports_proxy_command: proxy,
             supports_mcp: false,
+            supports_otp: false,
         }
     }
 

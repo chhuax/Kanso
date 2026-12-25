@@ -376,7 +376,7 @@ pub(super) fn needs_user(need: UserNeed) -> ToolError {
     ToolError::new(
         "NEEDS_USER",
         format!(
-            "Connecting needs the user: {reason}. Kanso never prompts the user on behalf of MCP. \
+            "Connecting needs the user: {reason}. Kanso does not ask for passwords or codes on behalf of MCP. \
              Ask the user to open this session in Kanso first; once it is connected, call again."
         ),
     )

@@ -117,13 +117,14 @@ impl HeadlessManager {
         self: &Arc<Self>,
         profile: ProfileId,
         mode: ConnectMode,
+        client: &str,
     ) -> Result<Acquired, CoreError> {
         let gate = self.profile_lock(profile);
         let _serial = gate.lock().await;
         if let Some(lease) = self.reuse(profile) {
             return Ok(Acquired::Lease(lease));
         }
-        match self.core.mcp_connect(profile, mode).await? {
+        match self.core.mcp_connect(profile, mode, client).await? {
             McpConnectOutcome::Connected { session, borrowed } => {
                 self.entries().insert(
                     profile,
@@ -306,7 +307,7 @@ mod tests {
         }
 
         async fn lease(&self, mode: ConnectMode) -> Lease {
-            match self.manager.acquire(self.web, mode).await.unwrap() {
+            match self.manager.acquire(self.web, mode, "test").await.unwrap() {
                 Acquired::Lease(l) => l,
                 _ => panic!("expected a lease"),
             }
@@ -341,7 +342,10 @@ mod tests {
     #[tokio::test]
     async fn reuse_only_without_a_connection_is_not_connected() {
         let e = env();
-        let r = e.manager.acquire(e.web, ConnectMode::ReuseOnly).await;
+        let r = e
+            .manager
+            .acquire(e.web, ConnectMode::ReuseOnly, "test")
+            .await;
         assert!(matches!(r, Ok(Acquired::NotConnected)));
         assert_eq!(e.manager.len(), 0);
     }
@@ -366,7 +370,10 @@ mod tests {
         // 用户关闭最后一个标签：core 一并关闭借用的无界面会话。
         e.core.close_session(tab);
         assert!(!e.alive(borrowed));
-        let r = e.manager.acquire(e.web, ConnectMode::ReuseOnly).await;
+        let r = e
+            .manager
+            .acquire(e.web, ConnectMode::ReuseOnly, "test")
+            .await;
         assert!(matches!(r, Ok(Acquired::NotConnected)));
         assert_eq!(e.manager.len(), 0, "失效条目应被移除");
     }
@@ -383,7 +390,10 @@ mod tests {
                     let (manager, web, barrier) = (e.manager.clone(), e.web, barrier.clone());
                     tokio::spawn(async move {
                         barrier.wait().await;
-                        match manager.acquire(web, ConnectMode::NonInteractive).await {
+                        match manager
+                            .acquire(web, ConnectMode::NonInteractive, "test")
+                            .await
+                        {
                             Ok(Acquired::Lease(l)) => l,
                             _ => panic!("expected a lease"),
                         }
@@ -470,7 +480,10 @@ mod tests {
         let manager = HeadlessManager::new(core.clone(), clock, Duration::from_millis(50));
         let stop = CancellationToken::new();
         let reaper = tokio::spawn(manager.clone().run_reaper(stop.clone()));
-        let session = match manager.acquire(web, ConnectMode::NonInteractive).await {
+        let session = match manager
+            .acquire(web, ConnectMode::NonInteractive, "test")
+            .await
+        {
             Ok(Acquired::Lease(l)) => l.session(),
             _ => panic!("expected a lease"),
         };

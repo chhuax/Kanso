@@ -6,13 +6,14 @@
 #![cfg(unix)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use kanso_core::mcp::{ConnectMode, McpConnectOutcome, UserNeed, WaitLimits};
 use kanso_core::{
     CollectingEventSink, Core, CoreConfig, CoreError, OpenTarget, Platform, SecretKind,
 };
-use kanso_secret::{MemorySecretStore, SecretRef, SecretStore};
+use kanso_secret::{MemorySecretStore, OtpRequest, OtpVault, SecretError, SecretRef, SecretStore};
 use kanso_ssh::test_server::{
     KbdRoundSpec, Policy, ServerConfig, TestServer, ed25519_key, methods, public_key_blob,
 };
@@ -22,7 +23,7 @@ use kanso_types::profile::{
     AuthMethod, EncodingLabel, Profile, ProfileKind, SshProfile, SshTarget,
 };
 use kanso_types::secret::SecretString;
-use kanso_types::{CoreEvent, GridSize, ProfileId, SessionId};
+use kanso_types::{CoreEvent, GridSize, Message, ProfileId, SessionId};
 use russh::MethodKind;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -35,10 +36,78 @@ struct Env {
     log: std::sync::Mutex<Vec<CoreEvent>>,
     known_hosts: Arc<KnownHostsFile>,
     secrets: Arc<MemorySecretStore>,
+    vault: Arc<FakeVault>,
     server: TestServer,
     profile: Profile,
     rt: tokio::runtime::Runtime,
     _tmp: tempfile::TempDir,
+}
+
+/// 用户在系统验证框里的反应。
+#[derive(Clone, Copy, Default, PartialEq)]
+enum User {
+    #[default]
+    Approves,
+    Denies,
+    /// 一直不理会，直到请求被取消。
+    Ignores,
+}
+
+/// 不弹框的 [`OtpVault`]：按 `user` 决定结果，并记下显示过的说明与取消次数。
+#[derive(Default)]
+struct FakeVault {
+    user: std::sync::Mutex<User>,
+    reasons: std::sync::Mutex<Vec<Message>>,
+    cancelled: Arc<AtomicUsize>,
+}
+
+struct FakeRequest {
+    user: User,
+    sealed: SecretString,
+    cancelled: Arc<AtomicUsize>,
+}
+
+impl OtpVault for FakeVault {
+    fn seal(&self, plain: &SecretString) -> Result<SecretString, SecretError> {
+        Ok(SecretString::new(
+            plain.expose().chars().rev().collect::<String>(),
+        ))
+    }
+
+    fn request(&self, sealed: SecretString, reason: Message) -> Box<dyn OtpRequest> {
+        self.reasons.lock().unwrap().push(reason);
+        Box::new(FakeRequest {
+            user: *self.user.lock().unwrap(),
+            sealed,
+            cancelled: self.cancelled.clone(),
+        })
+    }
+}
+
+impl OtpRequest for FakeRequest {
+    fn wait(&self) -> Result<SecretString, SecretError> {
+        while self.user == User::Ignores && self.cancelled.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.user != User::Approves {
+            return Err(SecretError::AccessDenied);
+        }
+        Ok(SecretString::new(
+            self.sealed.expose().chars().rev().collect::<String>(),
+        ))
+    }
+
+    fn cancel(&self) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// 问 `rounds` 次验证码、接受任何答案的服务器。
+fn otp_server(rounds: usize) -> ServerConfig {
+    let mut cfg = kbd_server();
+    cfg.policy.kbd = vec![KbdRoundSpec::question("[MFA auth]: ", false); rounds];
+    cfg.policy.kbd_expect = vec![];
+    cfg
 }
 
 fn password_server() -> ServerConfig {
@@ -82,6 +151,8 @@ impl Env {
         let known_hosts = Arc::new(KnownHostsFile::new(tmp.path().join("known_hosts")));
         let mut platform = Platform::for_tests(sink.clone());
         platform.secrets = secrets.clone();
+        let vault = Arc::new(FakeVault::default());
+        platform.otp = Some(vault.clone());
         platform.host_keys = Some(known_hosts.clone());
         let core = Core::new_with_base_env(
             CoreConfig::new(tmp.path().join("data"), "0.0.0-test", "test.kanso"),
@@ -116,6 +187,7 @@ impl Env {
             log: Default::default(),
             known_hosts,
             secrets,
+            vault,
             server,
             profile,
             rt,
@@ -226,7 +298,7 @@ impl Env {
 
     fn connect(&self, mode: ConnectMode) -> Result<McpConnectOutcome, CoreError> {
         self.rt
-            .block_on(self.core.mcp_connect(self.profile.id, mode))
+            .block_on(self.core.mcp_connect(self.profile.id, mode, "test"))
     }
 
     fn connected(&self, mode: ConnectMode) -> (SessionId, bool) {
@@ -252,6 +324,37 @@ impl Env {
                 },
             ))
             .unwrap()
+    }
+
+    fn save_otp_key(&self) {
+        self.rt
+            .block_on(self.core.set_credential(
+                self.profile.id,
+                SecretKind::Otp,
+                SecretString::new("JBSWY3DPEHPK3PXP"),
+            ))
+            .unwrap();
+    }
+
+    fn kbd_answers(&self) -> Vec<Vec<String>> {
+        self.server.stats.with(|o| o.kbd_answers.clone())
+    }
+
+    /// 等到界面收到 keyboard-interactive 提问。
+    fn wait_kbd_prompt(&self) -> kanso_types::PromptId {
+        let mut found = None;
+        self.wait_until("keyboard-interactive prompt", || {
+            found = self.events().iter().find_map(|e| match e {
+                CoreEvent::Prompt {
+                    prompt,
+                    request: kanso_types::PromptRequest::KeyboardInteractive { .. },
+                    ..
+                } => Some(*prompt),
+                _ => None,
+            });
+            found.is_some()
+        });
+        found.unwrap()
     }
 
     fn assert_no_prompts(&self) {
@@ -306,6 +409,7 @@ fn reuse_only_without_connection_is_not_connected_and_never_dials() {
         env.profile.id,
         ConnectMode::ReuseOnly,
         GRID,
+        "test",
     ));
     assert_eq!(r.unwrap(), McpConnectOutcome::NotConnected);
     std::thread::sleep(Duration::from_millis(200));
@@ -319,7 +423,7 @@ fn unknown_profile_and_session_errors() {
     let ghost = ProfileId::new();
     assert!(matches!(
         env.rt
-            .block_on(env.core.mcp_connect(ghost, ConnectMode::ReuseOnly)),
+            .block_on(env.core.mcp_connect(ghost, ConnectMode::ReuseOnly, "test")),
         Err(CoreError::NoSuchProfile(p)) if p == ghost
     ));
     let r = env.rt.block_on(env.core.mcp_exec(
@@ -504,6 +608,7 @@ fn non_interactive_open_session_needs_user_and_closes_the_tab() {
         env.profile.id,
         ConnectMode::NonInteractive,
         GRID,
+        "test",
     ));
     assert_eq!(r.unwrap(), McpConnectOutcome::NeedsUser(UserNeed::Password));
     assert!(env.core.sessions().is_empty(), "失败的标签必须被关闭");
@@ -569,7 +674,7 @@ fn different_user_never_shares_the_connection() {
     // MCP 与用户打开都不能借用别的用户名的连接。
     assert_eq!(
         env.rt
-            .block_on(env.core.mcp_connect(other, ConnectMode::ReuseOnly))
+            .block_on(env.core.mcp_connect(other, ConnectMode::ReuseOnly, "test"))
             .unwrap(),
         McpConnectOutcome::NotConnected
     );
@@ -638,7 +743,7 @@ fn dropped_connect_future_leaves_no_orphan_session() {
         tokio::time::timeout(
             Duration::from_micros(1),
             env.core
-                .mcp_connect(env.profile.id, ConnectMode::NonInteractive),
+                .mcp_connect(env.profile.id, ConnectMode::NonInteractive, "test"),
         )
         .await
     });
@@ -658,7 +763,7 @@ fn dropped_open_session_future_closes_the_pending_tab() {
         tokio::time::timeout(
             Duration::from_micros(1),
             env.core
-                .mcp_open_session(env.profile.id, ConnectMode::NonInteractive, GRID),
+                .mcp_open_session(env.profile.id, ConnectMode::NonInteractive, GRID, "test"),
         )
         .await
     });
@@ -676,7 +781,7 @@ fn open_session_reuses_connection_and_appears_in_sessions() {
         .rt
         .block_on(
             env.core
-                .mcp_open_session(env.profile.id, ConnectMode::ReuseOnly, GRID),
+                .mcp_open_session(env.profile.id, ConnectMode::ReuseOnly, GRID, "test"),
         )
         .unwrap();
     let McpConnectOutcome::Connected { session, borrowed } = r else {
@@ -874,4 +979,120 @@ fn rejected_saved_password_is_asked_again_and_replaced() {
         env.core.session_info(tab).map(|i| i.state) == Some(SessionState::Connected)
     });
     assert_eq!(env.secrets.get(&secret).unwrap().unwrap().expose(), "pw");
+}
+
+// ---- 自动填写验证码 ----
+
+fn is_code(answers: &[String]) -> bool {
+    matches!(answers, [c] if c.len() == 6 && c.chars().all(|c| c.is_ascii_digit()))
+}
+
+#[test]
+fn otp_key_is_validated_sealed_and_removable() {
+    let env = Env::new(otp_server(1));
+    let id = env.profile.id;
+    let bad = env.rt.block_on(env.core.set_credential(
+        id,
+        SecretKind::Otp,
+        SecretString::new("123456"),
+    ));
+    assert_eq!(bad, Err(CoreError::User(Message::OtpKeyInvalid {})));
+    assert!(!env.rt.block_on(env.core.has_otp_key(id)));
+
+    env.save_otp_key();
+    assert!(env.rt.block_on(env.core.has_otp_key(id)));
+    let r = SecretRef {
+        profile: id,
+        kind: SecretKind::Otp,
+    };
+    let stored = env.secrets.get(&r).unwrap().unwrap();
+    assert_ne!(stored.expose(), "JBSWY3DPEHPK3PXP", "不得明文保存");
+
+    env.rt.block_on(env.core.remove_otp_key(id)).unwrap();
+    assert!(!env.rt.block_on(env.core.has_otp_key(id)));
+}
+
+#[test]
+fn approved_otp_is_filled_without_prompting() {
+    let env = Env::new(otp_server(1));
+    env.save_otp_key();
+    env.open_tab();
+    env.assert_no_prompts();
+    assert!(is_code(&env.kbd_answers()[0]));
+    assert!(matches!(
+        env.vault.reasons.lock().unwrap()[..],
+        [Message::OtpUnlockReason { .. }]
+    ));
+}
+
+#[test]
+fn denied_otp_falls_back_to_the_manual_prompt() {
+    let env = Env::new(otp_server(1));
+    env.save_otp_key();
+    *env.vault.user.lock().unwrap() = User::Denies;
+    env.core
+        .open_session(OpenTarget::Profile(env.profile.id), GRID)
+        .unwrap();
+    env.wait_kbd_prompt();
+    assert!(env.kbd_answers().is_empty());
+}
+
+/// 服务器再问一次（通常是验证码被拒）时交给用户，不重复自动填写。
+#[test]
+fn otp_is_filled_at_most_once_per_connection() {
+    let env = Env::new(otp_server(2));
+    env.save_otp_key();
+    env.core
+        .open_session(OpenTarget::Profile(env.profile.id), GRID)
+        .unwrap();
+    env.wait_kbd_prompt();
+    assert_eq!(env.kbd_answers().len(), 1);
+    assert_eq!(env.vault.reasons.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn closing_the_session_dismisses_the_system_dialog() {
+    let env = Env::new(otp_server(1));
+    env.save_otp_key();
+    *env.vault.user.lock().unwrap() = User::Ignores;
+    let id = env
+        .core
+        .open_session(OpenTarget::Profile(env.profile.id), GRID)
+        .unwrap();
+    env.wait_until("dialog shown", || {
+        !env.vault.reasons.lock().unwrap().is_empty()
+    });
+    env.core.close_session(id);
+    env.wait_until("dialog cancelled", || {
+        env.vault.cancelled.load(Ordering::SeqCst) > 0
+    });
+}
+
+#[test]
+fn mcp_connects_after_the_user_approves_and_names_the_client() {
+    let env = Env::new(otp_server(1));
+    env.trust_server();
+    env.save_otp_key();
+    env.connected(ConnectMode::NonInteractive);
+    env.assert_no_prompts();
+    assert!(matches!(
+        &env.vault.reasons.lock().unwrap()[..],
+        [Message::OtpUnlockReasonMcp { client, .. }] if client == "test"
+    ));
+}
+
+#[test]
+fn mcp_needs_user_when_denied_or_without_a_key() {
+    let env = Env::new(otp_server(1));
+    env.trust_server();
+    let need = McpConnectOutcome::NeedsUser(UserNeed::KeyboardInteractive);
+    // 没设置密钥：不弹系统验证框。
+    assert_eq!(env.connect(ConnectMode::NonInteractive).unwrap(), need);
+    assert!(env.vault.reasons.lock().unwrap().is_empty());
+
+    env.save_otp_key();
+    *env.vault.user.lock().unwrap() = User::Denies;
+    assert_eq!(env.connect(ConnectMode::NonInteractive).unwrap(), need);
+    env.assert_no_prompts();
+    assert!(env.kbd_answers().is_empty());
 }

@@ -316,6 +316,12 @@ fn build_core(args: &Args, tx: UnboundedSender<CoreEvent>) -> Result<Arc<Core>, 
     if !args.selftest && !SETTINGS_TEST.load(Ordering::Relaxed) {
         platform.secrets = Arc::new(kanso_secret::PlatformSecretStore::new(BUNDLE_ID));
         platform.host_keys = None;
+        #[cfg(target_os = "macos")]
+        {
+            platform.otp =
+                kanso_secret::SecureEnclaveVault::new(kanso_gpui::app::launcher::render_message)
+                    .map(|v| Arc::new(v) as _);
+        }
     }
     // 交互式桌面会话里通常没有 HOME，而核心按 `$HOME/.ssh/known_hosts` 找主机密钥：用 USERPROFILE 补上。
     let env: Vec<(String, String)> = std::env::vars().collect();

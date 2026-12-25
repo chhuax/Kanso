@@ -71,6 +71,8 @@ pub trait ProfileStore {
         kind: SecretKind,
         secret: SecretString,
     ) -> CoreResult<()>;
+    /// 移除 MFA 密钥。
+    async fn remove_otp_key(&self, profile: ProfileId) -> CoreResult<()>;
 }
 
 /// 控制器需要的全部能力。
@@ -154,6 +156,10 @@ impl ProfileStore for Core {
     ) -> CoreResult<()> {
         Core::set_credential(self, profile, kind, secret).await
     }
+
+    async fn remove_otp_key(&self, profile: ProfileId) -> CoreResult<()> {
+        Core::remove_otp_key(self, profile).await
+    }
 }
 
 impl<T: SessionBackend + ?Sized> SessionBackend for Arc<T> {
@@ -232,6 +238,10 @@ impl<T: ProfileStore + ?Sized> ProfileStore for Arc<T> {
         secret: SecretString,
     ) -> CoreResult<()> {
         (**self).set_credential(profile, kind, secret).await
+    }
+
+    async fn remove_otp_key(&self, profile: ProfileId) -> CoreResult<()> {
+        (**self).remove_otp_key(profile).await
     }
 }
 

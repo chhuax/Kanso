@@ -223,11 +223,11 @@ fn real_mcp_methods_on_missing_targets_do_not_panic() {
         Err(CoreError::NoSuchSession(s))
     );
     assert_eq!(
-        rt.block_on(core.mcp_connect(p, ConnectMode::ReuseOnly)),
+        rt.block_on(core.mcp_connect(p, ConnectMode::ReuseOnly, "test")),
         Err(CoreError::NoSuchProfile(p))
     );
     assert_eq!(
-        rt.block_on(core.mcp_open_session(p, ConnectMode::NonInteractive, GRID)),
+        rt.block_on(core.mcp_open_session(p, ConnectMode::NonInteractive, GRID, "test")),
         Err(CoreError::NoSuchProfile(p))
     );
     assert_eq!(
@@ -283,21 +283,21 @@ fn mock_connect_reuse_only_and_mfa_need_user() {
     let mfa = mock_profile(&core, "mfa-bastion");
 
     assert_eq!(
-        rt.block_on(core.mcp_connect(web, ConnectMode::ReuseOnly)),
+        rt.block_on(core.mcp_connect(web, ConnectMode::ReuseOnly, "test")),
         Ok(McpConnectOutcome::NotConnected)
     );
     assert_eq!(
-        rt.block_on(core.mcp_connect(mfa, ConnectMode::NonInteractive)),
+        rt.block_on(core.mcp_connect(mfa, ConnectMode::NonInteractive, "test")),
         Ok(McpConnectOutcome::NeedsUser(UserNeed::KeyboardInteractive))
     );
     assert_eq!(
-        rt.block_on(core.mcp_open_session(mfa, ConnectMode::NonInteractive, GRID)),
+        rt.block_on(core.mcp_open_session(mfa, ConnectMode::NonInteractive, GRID, "test")),
         Ok(McpConnectOutcome::NeedsUser(UserNeed::KeyboardInteractive))
     );
 
     // 自建的无界面会话：不出现在 sessions() 里，但能查到状态、能执行。
     let Ok(McpConnectOutcome::Connected { session, borrowed }) =
-        rt.block_on(core.mcp_connect(web, ConnectMode::NonInteractive))
+        rt.block_on(core.mcp_connect(web, ConnectMode::NonInteractive, "test"))
     else {
         panic!("expected connected");
     };
@@ -329,7 +329,7 @@ fn mock_borrowed_session_released_with_last_user_tab() {
     );
 
     let Ok(McpConnectOutcome::Connected { session, borrowed }) =
-        rt.block_on(core.mcp_connect(web, ConnectMode::ReuseOnly))
+        rt.block_on(core.mcp_connect(web, ConnectMode::ReuseOnly, "test"))
     else {
         panic!("expected borrowed connection");
     };
@@ -340,7 +340,7 @@ fn mock_borrowed_session_released_with_last_user_tab() {
     // 用户关掉最后一个标签，借用的无界面会话随之关闭（spec/mcp.md §2.4）。
     assert!(core.mcp_session_status(session).is_none());
     assert_eq!(
-        rt.block_on(core.mcp_connect(web, ConnectMode::ReuseOnly)),
+        rt.block_on(core.mcp_connect(web, ConnectMode::ReuseOnly, "test")),
         Ok(McpConnectOutcome::NotConnected)
     );
 }
@@ -352,7 +352,7 @@ fn mock_open_session_reuses_live_connection() {
     let web = mock_profile(&core, "web-01");
     let first = core.open_session(OpenTarget::Profile(web), GRID).unwrap();
     let Ok(McpConnectOutcome::Connected { session, borrowed }) =
-        rt.block_on(core.mcp_open_session(web, ConnectMode::ReuseOnly, GRID))
+        rt.block_on(core.mcp_open_session(web, ConnectMode::ReuseOnly, GRID, "test"))
     else {
         panic!("expected a duplicated tab");
     };
@@ -437,7 +437,7 @@ fn mock_sftp_write_create_new_refuses_existing() {
     let rt = rt();
     let web = mock_profile(&core, "web-01");
     let Ok(McpConnectOutcome::Connected { session, .. }) =
-        rt.block_on(core.mcp_connect(web, ConnectMode::NonInteractive))
+        rt.block_on(core.mcp_connect(web, ConnectMode::NonInteractive, "test"))
     else {
         panic!("expected connected");
     };
@@ -461,7 +461,7 @@ fn mock_transfer_and_wait_completes_and_can_be_cancelled() {
     let rt = rt();
     let web = mock_profile(&core, "web-01");
     let Ok(McpConnectOutcome::Connected { session, .. }) =
-        rt.block_on(core.mcp_connect(web, ConnectMode::NonInteractive))
+        rt.block_on(core.mcp_connect(web, ConnectMode::NonInteractive, "test"))
     else {
         panic!("expected connected");
     };
@@ -539,7 +539,7 @@ fn mock_open_session_on_live_mfa_tab_never_prompts() {
 
     // 用户已经完成验证：MCP 打开新标签复用这条连接，不再提问，新标签直接是已连接（spec/mcp.md 验收 12）。
     let Ok(McpConnectOutcome::Connected { session, borrowed }) =
-        rt.block_on(core.mcp_open_session(mfa, ConnectMode::NonInteractive, GRID))
+        rt.block_on(core.mcp_open_session(mfa, ConnectMode::NonInteractive, GRID, "test"))
     else {
         panic!("expected reuse of the verified connection");
     };

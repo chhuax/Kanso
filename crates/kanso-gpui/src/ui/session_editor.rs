@@ -67,6 +67,7 @@ enum Text {
     Password,
     KeyPath,
     KeyPassphrase,
+    OtpKey,
     Proxy,
     Locale,
     KeepaliveInterval,
@@ -110,6 +111,7 @@ enum Row {
     Password,
     KeyPath,
     KeyPassphrase,
+    OtpKey,
     Jump,
     Proxy,
     EncodingLocale,
@@ -130,6 +132,7 @@ fn row_of(stop: Stop) -> Row {
         Stop::Text(Text::Password) => Row::Password,
         Stop::Text(Text::KeyPath) => Row::KeyPath,
         Stop::Text(Text::KeyPassphrase) => Row::KeyPassphrase,
+        Stop::Text(Text::OtpKey) => Row::OtpKey,
         Stop::Pick(Pick::Jump) => Row::Jump,
         Stop::Text(Text::Proxy) => Row::Proxy,
         Stop::Pick(Pick::Encoding) | Stop::Text(Text::Locale) => Row::EncodingLocale,
@@ -176,6 +179,9 @@ pub(crate) struct SessionEditorView {
     password: Entity<TextInput>,
     key_path: Entity<TextInput>,
     key_passphrase: Entity<TextInput>,
+    otp_key: Entity<TextInput>,
+    /// 已保存 MFA 密钥（打开编辑框后异步查到）。
+    otp_saved: bool,
     proxy: Entity<TextInput>,
     locale: Entity<TextInput>,
     keepalive_interval: Entity<TextInput>,
@@ -214,7 +220,7 @@ fn appearance(window: &Window) -> Appearance {
     super::display::window_appearance(window)
 }
 
-const ALL_FIELDS: [EditorField; 24] = [
+const ALL_FIELDS: [EditorField; 25] = [
     EditorField::Name,
     EditorField::Kind,
     EditorField::Color,
@@ -229,6 +235,7 @@ const ALL_FIELDS: [EditorField; 24] = [
     EditorField::Password,
     EditorField::KeyPath,
     EditorField::KeyPassphrase,
+    EditorField::OtpKey,
     EditorField::Jump,
     EditorField::ProxyCommand,
     EditorField::Encoding,
@@ -252,6 +259,7 @@ impl SessionEditorView {
     ) -> Self {
         let options = EditorOptions {
             supports_mcp: kanso_mcp_server::supported(),
+            supports_otp: core.otp_supported(),
             ..EditorOptions::default()
         };
         let mut model = match editing {
@@ -344,6 +352,14 @@ impl SessionEditorView {
             cx,
         );
         let key_passphrase = text(Text::KeyPassphrase, "", &keep, true, window, cx);
+        let otp_key = text(
+            Text::OtpKey,
+            "",
+            &render_message(&Message::UiOtpKeyHint {}),
+            true,
+            window,
+            cx,
+        );
         let proxy = text(
             Text::Proxy,
             &model.proxy_command,
@@ -569,6 +585,8 @@ impl SessionEditorView {
             password,
             key_path,
             key_passphrase,
+            otp_key,
+            otp_saved: false,
             proxy,
             locale,
             keepalive_interval,
@@ -594,6 +612,7 @@ impl SessionEditorView {
         };
         view.refresh_visible();
         view.sync_exclusive(cx);
+        view.load_otp_state(cx);
         if custom_local {
             view.shell.read(cx).focus(window);
         } else {
@@ -608,6 +627,48 @@ impl SessionEditorView {
             }
         });
         view
+    }
+
+    /// 查询是否已保存 MFA 密钥。异步：读凭据库可能等待系统授权。
+    fn load_otp_state(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.model.as_ref().map(|m| m.profile_id()) else {
+            return;
+        };
+        if !self.editing || !self.vis(EditorField::OtpKey) {
+            return;
+        }
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let saved = core.has_otp_key(id).await;
+            this.update(cx, |this, cx| {
+                this.otp_saved = saved;
+                this.sync_otp_hint(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn sync_otp_hint(&mut self, cx: &mut Context<Self>) {
+        let removing = self.model.as_ref().is_some_and(|m| m.remove_otp);
+        let hint = if removing {
+            Message::UiOtpKeyWillRemove {}
+        } else if self.otp_saved {
+            Message::UiOtpKeySaved {}
+        } else {
+            Message::UiOtpKeyHint {}
+        };
+        self.otp_key.update(cx, |t, cx| {
+            t.set_placeholder(render_message(&hint).into(), cx)
+        });
+        cx.notify();
+    }
+
+    fn toggle_remove_otp(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.model.as_mut() {
+            m.remove_otp = !m.remove_otp;
+            self.sync_otp_hint(cx);
+        }
     }
 
     fn refresh_visible(&mut self) {
@@ -662,6 +723,7 @@ impl SessionEditorView {
             Text::Password => m.password = v,
             Text::KeyPath => m.key_path = v,
             Text::KeyPassphrase => m.key_passphrase = v,
+            Text::OtpKey => m.otp_key = v,
             Text::Proxy => m.proxy_command = v,
             Text::Locale => m.locale = v,
             Text::KeepaliveInterval | Text::KeepaliveMaxMisses | Text::IdleInterval => {
@@ -896,6 +958,7 @@ impl SessionEditorView {
             Text::Password => &self.password,
             Text::KeyPath => &self.key_path,
             Text::KeyPassphrase => &self.key_passphrase,
+            Text::OtpKey => &self.otp_key,
             Text::Proxy => &self.proxy,
             Text::Locale => &self.locale,
             Text::KeepaliveInterval => &self.keepalive_interval,
@@ -937,6 +1000,7 @@ impl SessionEditorView {
             (F::Password, Stop::Text(Text::Password)),
             (F::KeyPath, Stop::Text(Text::KeyPath)),
             (F::KeyPassphrase, Stop::Text(Text::KeyPassphrase)),
+            (F::OtpKey, Stop::Text(Text::OtpKey)),
             (F::Jump, Stop::Pick(Pick::Jump)),
             (F::ProxyCommand, Stop::Text(Text::Proxy)),
             (F::Encoding, Stop::Pick(Pick::Encoding)),
@@ -1018,6 +1082,7 @@ impl SessionEditorView {
             Text::Password,
             Text::KeyPath,
             Text::KeyPassphrase,
+            Text::OtpKey,
             Text::Proxy,
             Text::Locale,
         ]
@@ -1406,24 +1471,10 @@ impl Render for SessionEditorView {
             ));
         }
         if self.vis(F::KeyPath) {
-            let browse = div()
-                .id("browse-key")
-                .flex_none()
-                .h(px(30.0))
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(th.c("border.strong"))
-                .bg(th.c("bg.buttonSecondary"))
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.88))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| this.browse_key(window, cx)),
-                )
-                .child(tr(Message::UiChoose {}));
+            let browse = small_button(th, "browse-key", &tr(Message::UiChoose {})).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.browse_key(window, cx)),
+            );
             rows.push((
                 Row::KeyPath,
                 self.field(
@@ -1443,6 +1494,37 @@ impl Render for SessionEditorView {
                     th,
                     &tr(Message::UiKeyPassphrase {}),
                     self.key_passphrase.clone(),
+                )
+                .into_any_element(),
+            ));
+        }
+        if self.vis(F::OtpKey) {
+            let removing = self.model.as_ref().is_some_and(|m| m.remove_otp);
+            let toggle = self.otp_saved.then(|| {
+                small_button(
+                    th,
+                    "remove-otp",
+                    &tr(if removing {
+                        Message::UiOtpKeyKeep {}
+                    } else {
+                        Message::UiOtpKeyRemove {}
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.toggle_remove_otp(cx)),
+                )
+            });
+            rows.push((
+                Row::OtpKey,
+                self.field(
+                    th,
+                    &tr(Message::UiOtpKey {}),
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(self.otp_key.clone()))
+                        .children(toggle),
                 )
                 .into_any_element(),
             ));
@@ -1716,8 +1798,26 @@ impl Render for SessionEditorView {
 impl SessionEditorView {
     /// 明文用完即清：宿主丢弃实体前调用，把密码类输入框清空。
     pub(crate) fn wipe_secrets(&mut self, cx: &mut Context<Self>) {
-        for input in [&self.password, &self.key_passphrase] {
+        for input in [&self.password, &self.key_passphrase, &self.otp_key] {
             input.update(cx, |t, cx| t.set_text("", cx));
         }
     }
+}
+
+/// 输入框右侧的小按钮。
+fn small_button(th: Theme, id: &'static str, text: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(th.c("border.strong"))
+        .bg(th.c("bg.buttonSecondary"))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+        .child(text.to_owned())
 }
