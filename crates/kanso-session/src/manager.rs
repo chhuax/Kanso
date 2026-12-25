@@ -63,13 +63,15 @@ pub enum OpenRequest {
     /// SSH 会话在**同一个已认证连接**上再开一个 shell 通道，不重新握手认证（ssh.md §6）。
     Duplicate(SessionId),
     /// 新建**可见**的 SSH / 纯 SFTP 会话，但连接用调用方给的这一条（不新建、不认证），
-    /// 相当于"在别处已认证的连接上再开一个标签"（core 用它做按 Profile 的连接复用）。
-    /// `launch` 里的连接器此时不会被调用；连接已断时新会话以 `SshSharedConnectionClosed` 关闭。
+    /// 相当于"在别处已认证的连接上再开一个标签"（core 用它做按连接目标的复用）。
+    /// 连接已断或服务器拒绝再开通道时：`fall_back` 为真就用 `launch` 的连接器新建，否则新会话以错误关闭。
     SshShared {
         /// 启动参数（决定开 shell 还是纯 SFTP）。
         launch: SshLaunch,
         /// 要共享的连接。
         connection: Connection,
+        /// 共享失败时是否改为新建连接。
+        fall_back: bool,
     },
     /// 新建**无界面**会话（MCP 的 `mcp_connect`）：机制同纯 SFTP 会话（不开 shell、不产生终端帧），
     /// 不出现在 [`SessionManager::sessions`] 里，也不向 UI 发会话类事件，只放行传输事件。
@@ -386,8 +388,17 @@ impl SessionManager {
             OpenRequest::Ssh(launch) => {
                 return self.open_ssh(launch, Source::Connect, size, false);
             }
-            OpenRequest::SshShared { launch, connection } => {
-                return self.open_ssh(launch, Source::Shared(Some(connection)), size, false);
+            OpenRequest::SshShared {
+                launch,
+                connection,
+                fall_back,
+            } => {
+                let source = if fall_back {
+                    Source::PreferShared(connection)
+                } else {
+                    Source::Shared(Some(connection))
+                };
+                return self.open_ssh(launch, source, size, false);
             }
             OpenRequest::Headless { launch, connection } => {
                 let source = connection.map_or(Source::Connect, |c| Source::Shared(Some(c)));

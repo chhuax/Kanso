@@ -454,6 +454,18 @@ fn hop_spec(id: ProfileId, name: &str, t: &kanso_types::profile::SshTarget) -> C
     }
 }
 
+/// 连接目标的标识：整条链每一跳的地址、用户、认证方式，加上 ProxyCommand，全部相同才算同一目标。
+///
+/// 用户名必须参与比较：有些堡垒机把目标机写在用户名里，忽略它会把命令发到错误的机器上。
+fn target_key(chain: &[ConnectSpec], proxy_command: Option<&str>) -> String {
+    let hops: Vec<_> = chain
+        .iter()
+        .map(|h| (&h.endpoint.host, h.endpoint.port, &h.user, &h.auth))
+        .collect();
+    // `Debug` 会给字符串加引号并转义，各字段不会混淆。
+    format!("{hops:?} {proxy_command:?}")
+}
+
 /// 真实 core。
 pub(crate) struct RealCore {
     /// tokio 运行时（architecture §4：进程内唯一，工作线程数 `min(4, 核数)`）。
@@ -1027,10 +1039,13 @@ impl RealCore {
                 match launch {
                     ProfileLaunch::Local(local) => OpenRequest::Local(local),
                     ProfileLaunch::Ssh(launch) => {
-                        // 这个 Profile 有 MCP 自建的连接时与它共享，不再新建连接、不再认证
-                        // （spec/mcp.md §2.4）；用户自己已有的标签不触发共享，那是两条独立连接。
-                        match self.find_self_built(id) {
-                            Some(connection) => OpenRequest::SshShared { launch, connection },
+                        // 已有到同一目标的连接（用户的标签或 MCP 自建）时共享，不再认证（ssh.md §6）。
+                        match self.find_reusable(&launch.target_key) {
+                            Some((connection, _)) => OpenRequest::SshShared {
+                                launch,
+                                connection,
+                                fall_back: true,
+                            },
                             None => OpenRequest::Ssh(launch),
                         }
                     }
@@ -1219,6 +1234,7 @@ impl RealCore {
                 .collect(),
             ..chain[chain.len() - 1].endpoint.clone()
         };
+        let key = target_key(&chain, proxy_command.as_deref());
         let connector = CoreSshConnector {
             prompts: Arc::clone(&self.prompts),
             events: Arc::clone(&self.events),
@@ -1235,7 +1251,8 @@ impl RealCore {
             encoding,
             locale,
             Arc::new(connector),
-        );
+        )
+        .target_key(key);
         // 空闲保活由 core 解析转义后传给会话层；SFTP 会话虽带上参数，但没有 shell channel，
         // 会话层会在 sftp_only 分支提前返回，不会启动定时器。
         Ok(if target.keepalive.idle_enabled {

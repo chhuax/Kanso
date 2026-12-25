@@ -138,6 +138,8 @@ pub struct ServerConfig {
     /// 模拟交互 shell 的提示符；`Some` 时 shell 通道按行缓冲输入并"执行"（见 `fake_shell_input`），
     /// 用来测试依赖提示符的功能（命令跟踪推断）。`None` 时 shell 通道是原样回显。
     pub fake_shell_prompt: Option<Vec<u8>>,
+    /// 单条连接最多打开几个 session 通道，超过就拒绝（模拟 OpenSSH 的 MaxSessions）；`None` 不限。
+    pub max_sessions: Option<usize>,
 }
 
 impl Default for ServerConfig {
@@ -152,6 +154,7 @@ impl Default for ServerConfig {
             forwarding: true,
             sh_reply: None,
             fake_shell_prompt: None,
+            max_sessions: None,
         }
     }
 }
@@ -227,6 +230,7 @@ impl TestServer {
         let forwarding = cfg.forwarding;
         let sh_reply = cfg.sh_reply.map(Arc::new);
         let fake_prompt = cfg.fake_shell_prompt;
+        let max_sessions = cfg.max_sessions;
         let st = stats.clone();
         let sftp = cfg.sftp.map(|c| (c, sftp_stats.clone()));
         let task = tokio::spawn(async move {
@@ -249,6 +253,8 @@ impl TestServer {
                     fake_prompt: fake_prompt.clone(),
                     fake_line: Vec::new(),
                     fake_running: false,
+                    max_sessions,
+                    opened: 0,
                 };
                 st.with(|o| o.accepted += 1);
                 let config = config.clone();
@@ -306,6 +312,9 @@ struct TestHandler {
     fake_line: Vec<u8>,
     /// 模拟 shell 里有命令在"运行"（没有回到提示符）。
     fake_running: bool,
+    max_sessions: Option<usize>,
+    /// 本连接已打开的 session 通道数。
+    opened: usize,
 }
 
 impl TestHandler {
@@ -510,6 +519,13 @@ impl Handler for TestHandler {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.max_sessions.is_some_and(|max| self.opened >= max) {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        self.opened += 1;
         if self.sftp.is_some() {
             self.channels.insert(channel.id(), channel);
         }

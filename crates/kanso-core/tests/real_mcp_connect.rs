@@ -190,6 +190,40 @@ impl Env {
         id
     }
 
+    /// 另存一个会话：默认与 `profile` 目标相同，`edit` 可以改它的目标。
+    fn add_profile(&self, edit: impl FnOnce(&mut SshTarget)) -> ProfileId {
+        let mut p = self.profile.clone();
+        p.id = ProfileId::new();
+        p.name = "other box".into();
+        let ProfileKind::Ssh(ssh) = &mut p.kind else {
+            unreachable!()
+        };
+        edit(&mut ssh.target);
+        let id = p.id;
+        self.secrets
+            .set(
+                &SecretRef {
+                    profile: id,
+                    kind: SecretKind::Password,
+                },
+                &SecretString::new("pw"),
+            )
+            .unwrap();
+        self.core.save_profile(p).unwrap();
+        id
+    }
+
+    fn open_profile(&self, profile: ProfileId) -> SessionId {
+        let id = self
+            .core
+            .open_session(OpenTarget::Profile(profile), GRID)
+            .unwrap();
+        self.wait_until("tab connected", || {
+            self.core.session_info(id).map(|i| i.state) == Some(SessionState::Connected)
+        });
+        id
+    }
+
     fn connect(&self, mode: ConnectMode) -> Result<McpConnectOutcome, CoreError> {
         self.rt
             .block_on(self.core.mcp_connect(self.profile.id, mode))
@@ -504,6 +538,84 @@ fn self_built_connection_is_shared_with_user_tab_and_outlives_it() {
     env.wait_until("server sees disconnect", || {
         env.server.stats.with(|o| o.closed == 1)
     });
+}
+
+#[test]
+fn opening_same_target_shares_the_connection_until_the_last_tab_closes() {
+    let env = Env::new(password_server());
+    env.save_password("pw");
+    let a = env.open_tab();
+    let b = env.open_tab();
+    let c = env.open_profile(env.add_profile(|_| {}));
+    assert_eq!(env.server_accepted(), 1);
+    assert_eq!(env.password_auths(), 1);
+
+    env.core.close_session(a);
+    env.core.close_session(b);
+    std::thread::sleep(Duration::from_millis(300));
+    env.server.stats.with(|o| assert_eq!(o.closed, 0));
+    env.core.close_session(c);
+    env.wait_until("server sees disconnect", || {
+        env.server.stats.with(|o| o.closed == 1)
+    });
+}
+
+#[test]
+fn different_user_never_shares_the_connection() {
+    let env = Env::new(password_server());
+    env.save_password("pw");
+    env.open_tab();
+    let other = env.add_profile(|t| t.user = "tester@10.0.0.2".into());
+    // MCP 与用户打开都不能借用别的用户名的连接。
+    assert_eq!(
+        env.rt
+            .block_on(env.core.mcp_connect(other, ConnectMode::ReuseOnly))
+            .unwrap(),
+        McpConnectOutcome::NotConnected
+    );
+    env.open_profile(other);
+    assert_eq!(env.server_accepted(), 2);
+}
+
+#[test]
+fn edited_profile_does_not_reuse_the_old_target() {
+    let env = Env::new(password_server());
+    env.save_password("pw");
+    env.open_tab();
+    let mut p = env.profile.clone();
+    let ProfileKind::Ssh(ssh) = &mut p.kind else {
+        unreachable!()
+    };
+    ssh.target.user = "someone-else".into();
+    env.core.save_profile(p).unwrap();
+    env.open_tab();
+    assert_eq!(env.server_accepted(), 2);
+}
+
+#[test]
+fn mcp_borrows_connection_of_another_profile_with_same_target() {
+    let env = Env::new(password_server());
+    env.save_password("pw");
+    let tab = env.open_profile(env.add_profile(|_| {}));
+    let (h, borrowed) = env.connected(ConnectMode::ReuseOnly);
+    assert!(borrowed);
+    assert_eq!(env.server_accepted(), 1);
+    // 用户关掉标签，MCP 的借用随之结束。
+    env.core.close_session(tab);
+    assert!(env.core.mcp_session_status(h).is_none());
+}
+
+#[test]
+fn falls_back_to_a_new_connection_when_server_limits_sessions() {
+    let env = Env::new(ServerConfig {
+        max_sessions: Some(1),
+        ..password_server()
+    });
+    env.save_password("pw");
+    env.open_tab();
+    env.open_tab();
+    assert_eq!(env.server_accepted(), 2);
+    assert_eq!(env.password_auths(), 2);
 }
 
 #[test]
