@@ -75,7 +75,21 @@ impl Fixture {
         }
     }
 
+    /// 完成 `initialize` 握手的客户端。
     fn client(&self) -> Client {
+        let mut c = self.connect();
+        let resp = c.request(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "tester", "version": "0"}}),
+        );
+        assert!(resp["result"].is_object(), "{resp}");
+        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        c
+    }
+
+    /// 只连上本机通道，还没有发任何 MCP 请求。
+    fn connect(&self) -> Client {
         let McpServerStatus::Running { socket_path } = self.server.status() else {
             panic!("not running")
         };
@@ -92,13 +106,6 @@ impl Fixture {
         c.writer
             .write_all(hello::encode(TOKEN, None, None).as_bytes())
             .unwrap();
-        let resp = c.request(
-            "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {},
-                   "clientInfo": {"name": "tester", "version": "0"}}),
-        );
-        assert!(resp["result"].is_object(), "{resp}");
-        c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         c
     }
 
@@ -570,4 +577,46 @@ fn every_call_including_rejected_ones_is_audited() {
         .filter(|r| r.entry.error_code.as_deref() == Some("ACCESS_DENIED"))
         .count();
     assert_eq!(denied, 4);
+}
+
+/// 2026-07-28 起的协议没有 `initialize`，客户端名称随每个请求的 `_meta` 带来。
+#[test]
+fn client_name_is_read_from_request_metadata_without_initialize() {
+    let f = Fixture::started();
+    let mut c = f.connect();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "new-agent", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let r = c.request("server/discover", json!({"_meta": meta}));
+    assert!(r["result"].is_object(), "{r}");
+    assert_eq!(f.server.clients()[0].name, "new-agent");
+    let r = c.request(
+        "tools/call",
+        json!({"name": "kanso_list_sessions", "arguments": {}, "_meta": meta}),
+    );
+    assert!(r["result"].is_object(), "{r}");
+    // 活动记录是异步写入的。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.audit_len() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let audit = f.core.mcp_audit(McpAuditFilter::default()).unwrap();
+    assert_eq!(audit[0].entry.client, "new-agent");
+}
+
+/// 客户端报了空名称：显示启动它的程序名，不留空白。
+#[test]
+fn blank_client_name_falls_back_to_the_launching_program() {
+    let f = Fixture::started();
+    let mut c = f.connect();
+    let r = c.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+               "clientInfo": {"name": "", "version": ""}}),
+    );
+    assert!(r["result"].is_object(), "{r}");
+    let name = f.server.clients()[0].name.clone();
+    assert!(!name.is_empty());
 }

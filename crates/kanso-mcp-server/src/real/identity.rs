@@ -155,6 +155,75 @@ pub(super) fn ancestors(pid: u32) -> Vec<u32> {
     }
 }
 
+/// 启动 `kanso-mcp` 的程序名，客户端没有自报名称时用来显示。同步系统调用，放进阻塞线程池调用。
+///
+/// 从对端的父进程往上找，跳过只负责转手启动的 shell；都读不到时为 `None`。
+pub(super) fn launcher_name(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    let table = kanso_mcp::windows::process_table().ok()?;
+    #[cfg(windows)]
+    let program = |p: u32| table.get(&p).map(|(_, name)| name.clone());
+    #[cfg(not(windows))]
+    let program = program_path;
+    ancestors(pid)
+        .into_iter()
+        .skip(1)
+        .filter_map(|p| program_name(&program(p)?))
+        .find(|name| !is_shell(name))
+}
+
+/// 程序路径对应的显示名：macOS 应用取最外层 `.app` 的名称，其他取不带 `.exe` 的文件名。
+fn program_name(path: &str) -> Option<String> {
+    let mut parts = path.split(['/', '\\']).filter(|p| !p.is_empty());
+    let app = parts.clone().find_map(|p| p.strip_suffix(".app"));
+    let name = match app {
+        Some(app) => app,
+        None => {
+            let file = parts.next_back()?;
+            file.strip_suffix(".exe").unwrap_or(file)
+        }
+    };
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "env" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+/// macOS：`proc_pidpath` 取可执行文件路径。
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn program_path(pid: u32) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = vec![0u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
+    // SAFETY: 缓冲区指针与长度来自同一个存活的局部变量；内核最多写入该长度。
+    let written = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            u32::try_from(buf.len()).ok()?,
+        )
+    };
+    let len = usize::try_from(written).ok().filter(|n| *n > 0)?;
+    Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+}
+
+/// Linux：读 `/proc/<pid>/exe`；程序文件被更新替换后内核会加上 ` (deleted)`，去掉它。
+#[cfg(target_os = "linux")]
+fn program_path(pid: u32) -> Option<String> {
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let path = path.to_string_lossy();
+    Some(path.strip_suffix(" (deleted)").unwrap_or(&path).to_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn program_path(_pid: u32) -> Option<String> {
+    None
+}
+
 /// 链的构造与平台无关，抽出来便于用假的父子关系测试。
 ///
 /// 对端自身的父进程都查不到，说明它已经退出（pid 可能已被复用），此时返回空链而不是 `[pid]`：
@@ -225,6 +294,35 @@ mod tests {
         assert_eq!(parse_stat_ppid("42 (zsh) S 41 42 42 0 -1"), Some(41));
         assert_eq!(parse_stat_ppid("42 (a) b (c)) S 7 1 1"), Some(7));
         assert_eq!(parse_stat_ppid("garbage"), None);
+    }
+
+    #[test]
+    fn program_names_are_readable() {
+        for (path, name) in [
+            (
+                "/Applications/Agent.app/Contents/Resources/bin/server",
+                "Agent",
+            ),
+            (
+                "/Applications/Agent.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper",
+                "Agent",
+            ),
+            ("/opt/homebrew/bin/codex", "codex"),
+            ("codex.exe", "codex"),
+            ("C:\\Tools\\agent.exe", "agent"),
+        ] {
+            assert_eq!(program_name(path).as_deref(), Some(name));
+        }
+        assert_eq!(program_name(""), None);
+        assert!(is_shell("zsh") && is_shell("PowerShell") && !is_shell("codex"));
+    }
+
+    /// 真实读取：测试进程一定是某个程序启动的。
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn launcher_of_this_test_process_is_known() {
+        let name = launcher_name(std::process::id()).unwrap();
+        assert!(!name.is_empty() && !name.contains('/'), "{name}");
     }
 
     #[test]

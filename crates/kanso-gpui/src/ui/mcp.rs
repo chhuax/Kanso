@@ -10,6 +10,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{Context, EventEmitter, Task};
 use kanso_core::Core;
 use kanso_gpui::app::launcher::render_message;
+use kanso_gpui::app::prompt_dialogs::mcp_client_name as client_name;
 use kanso_mcp_server::{
     McpActivity, McpClientInfo, McpClientKind, McpServer, McpServerConfig, McpServerDelegate,
     McpServerStatus, McpUnavailable, client_config, powershell_client_config,
@@ -409,14 +410,6 @@ fn open_server(core: &Arc<Core>, delegate: Arc<dyn McpServerDelegate>) -> (McpSe
         McpServer::new(core.clone(), delegate),
         TokenStore::new(core.bundle_id()),
     )
-}
-
-fn client_name(name: &str) -> String {
-    if name.trim().is_empty() {
-        render_message(&Message::WinMcpUnknownClient {})
-    } else {
-        name.to_owned()
-    }
 }
 
 fn token_error(error: impl std::fmt::Display) -> String {

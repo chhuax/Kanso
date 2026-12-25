@@ -47,6 +47,27 @@ pub fn target_text(target: &PromptTarget) -> String {
     s
 }
 
+/// MCP 客户端的显示名；客户端没有报名称时显示"未知客户端"。
+pub fn mcp_client_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        label(Message::WinMcpUnknownClient {}).to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// 系统验证框里的说明文字。
+pub fn otp_reason_text(message: &Message) -> String {
+    match message {
+        Message::OtpUnlockReasonMcp { client, user, host } => t(&Message::OtpUnlockReasonMcp {
+            client: mcp_client_name(client),
+            user: user.clone(),
+            host: host.clone(),
+        }),
+        other => t(other),
+    }
+}
+
 /// 提问对应的对话框规格；文件传输类提问（交给系统文件选择器）没有，返回 `None`。
 pub fn spec_for(dialog: &PromptDialog) -> Option<DialogSpec> {
     match dialog {
@@ -88,7 +109,7 @@ fn keyboard_interactive_spec(m: &KeyboardInteractivePrompt) -> DialogSpec {
     let mut spec = DialogSpec::new(&title).text(&target_text(&m.target));
     if let Some(client) = &m.requester {
         spec = spec.text(&t(&Message::UiPromptRequester {
-            client: client.clone(),
+            client: mcp_client_name(client),
             user: m.user.clone(),
         }));
     }
@@ -304,6 +325,16 @@ mod tests {
         let mcp = body(Some("codex".into()));
         assert!(mcp.contains("codex") && mcp.contains("MCP") && mcp.contains("ops"));
         assert!(!body(None).contains("MCP"));
+
+        // 客户端没报名称：不能留空白。
+        let unknown = label(Message::WinMcpUnknownClient {});
+        assert!(body(Some(String::new())).contains(unknown));
+        let reason = otp_reason_text(&Message::OtpUnlockReasonMcp {
+            client: String::new(),
+            user: "ops".into(),
+            host: "h:22".into(),
+        });
+        assert!(reason.contains(unknown), "{reason}");
     }
 
     #[test]

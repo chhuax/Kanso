@@ -614,7 +614,7 @@ ui-previously-recorded-at = 原记录位置
 ui-accept-new-key-and-connect = 接受新密钥并连接
 
 ui-verification-required = 需要验证
-ui-prompt-requester = { $client } 想通过 MCP 以 { $user } 登录。名称由该工具自己提供。如果不是你要求的，请取消。
+ui-prompt-requester = { $client } 想通过 MCP 以 { $user } 登录。名称仅供参考，如果不是你要求的，请取消。
 
 ui-continue = 继续
 

@@ -22,10 +22,11 @@ use kanso_types::mcp::{McpAccess, McpAuditDispatch as AuditDispatch, McpAuditEnt
 use kanso_types::profile::{Profile, ProfileKind, SessionKind};
 use kanso_types::{GridSize, ProfileId, SessionId};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+    Implementation, InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -1957,6 +1958,17 @@ impl KansoHandler {
     }
 }
 
+impl KansoHandler {
+    /// 记下请求 `_meta` 里的客户端名称（新协议每个请求都带，可以缺省）。客户端自报、不可信。
+    fn note_client_name(&self, context: &RequestContext<RoleServer>) {
+        if let Some(info) = context.meta.client_info()
+            && info.name != self.shared.registry.client_name(self.client_id)
+        {
+            self.shared.registry.set_name(self.client_id, info.name);
+        }
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for KansoHandler {
     fn get_info(&self) -> ServerConfig {
@@ -1968,6 +1980,30 @@ impl ServerHandler for KansoHandler {
                  authorization in Kanso: sessions whose access is Off are invisible. When a \
                  call returns NEEDS_USER, ask the user to open that session in Kanso first.",
             )
+    }
+
+    /// 2026-07-28 起的协议没有 `initialize`，以 `server/discover` 开始。
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        self.note_client_name(&context);
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // 客户端可以不发 `server/discover` 直接调用工具，所以这里也要取名称。
+        self.note_client_name(&context);
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
     }
 
     async fn initialize(

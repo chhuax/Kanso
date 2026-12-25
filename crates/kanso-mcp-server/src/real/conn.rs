@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::identity::{ClientIdentity, find_own_tab};
+use super::identity::{ClientIdentity, find_own_tab, launcher_name};
 use super::registry::Admission;
 use super::tools::KansoHandler;
 use super::{Shared, ipc};
@@ -123,14 +123,19 @@ pub(super) async fn handle(stream: ipc::Stream, shared: Arc<Shared>) {
     // `own_session` 只用于设置页展示，握手时算一次即可；它可能随标签增减而过时，
     // 拦截写操作不依赖它，以每次调用时现算的结果为准。
     // 读进程表是同步系统调用（每层一次），放进阻塞线程池，不占 MCP 运行时的 2 个工作线程。
-    let own = {
+    let (own, launcher) = {
         let core = shared.core.clone();
         let identity = identity.clone();
-        tokio::task::spawn_blocking(move || find_own_tab(&core, &identity))
-            .await
-            .ok()
-            .flatten()
+        tokio::task::spawn_blocking(move || {
+            (find_own_tab(&core, &identity), pid.and_then(launcher_name))
+        })
+        .await
+        .unwrap_or_default()
     };
+    // 先用启动它的程序名；客户端随后自报了名称就以自报的为准。
+    if let Some(name) = launcher {
+        shared.registry.set_name(id, name);
+    }
     if own.is_some() {
         shared.registry.set_own_session(id, own);
     }
