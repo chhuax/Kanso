@@ -51,6 +51,13 @@ fn password_server() -> ServerConfig {
     }
 }
 
+/// 只提供密码和公钥的堡垒机，不认测试用的公钥。
+fn bastion_server() -> ServerConfig {
+    let mut cfg = password_server();
+    cfg.policy.methods = methods(&[MethodKind::Password, MethodKind::PublicKey]);
+    cfg
+}
+
 fn kbd_server() -> ServerConfig {
     ServerConfig {
         policy: Policy {
@@ -126,6 +133,24 @@ impl Env {
                 &SecretString::new(pw),
             )
             .unwrap();
+    }
+
+    /// 私钥认证、密码已保存的会话，服务器不认它的公钥。
+    fn add_key_profile(&self, password: &str) -> ProfileId {
+        let path = self._tmp.path().join("id_ed25519");
+        let key = ed25519_key(2)
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        std::fs::write(&path, key.as_bytes()).unwrap();
+        let mut p = self.profile.clone();
+        let ProfileKind::Ssh(ssh) = &mut p.kind else {
+            unreachable!()
+        };
+        ssh.target.auth = AuthMethod::PrivateKey;
+        ssh.target.private_key_path = Some(path.to_string_lossy().into_owned());
+        self.core.save_profile(p).unwrap();
+        self.save_password(password);
+        self.profile.id
     }
 
     /// 预置服务器的主机密钥（测试服务器默认用 `ed25519_key(1)`），模拟"已知主机"。
@@ -693,4 +718,48 @@ async fn futures_join<F: std::future::Future>(futs: impl IntoIterator<Item = F>)
     })
     .await;
     results.into_iter().map(|r| r.unwrap()).collect()
+}
+
+/// 私钥 / agent 认证回退到密码时，也要使用已保存的密码。
+#[test]
+fn key_profile_falls_back_to_the_saved_password() {
+    let env = Env::new(bastion_server());
+    env.add_key_profile("pw");
+    env.open_tab();
+    env.assert_no_prompts();
+    assert_eq!(env.password_auths(), 1);
+}
+
+/// 保存的密码已失效时再问一次，选"记住"后覆盖旧密码。
+#[test]
+fn rejected_saved_password_is_asked_again_and_replaced() {
+    let env = Env::new(bastion_server());
+    let id = env.add_key_profile("old");
+    let secret = SecretRef {
+        profile: id,
+        kind: SecretKind::Password,
+    };
+    let tab = env
+        .core
+        .open_session(OpenTarget::Profile(id), GRID)
+        .unwrap();
+    let mut prompt = None;
+    env.wait_until("password prompt", || {
+        prompt = env.events().iter().find_map(|e| match e {
+            CoreEvent::Prompt { prompt, .. } => Some(*prompt),
+            _ => None,
+        });
+        prompt.is_some()
+    });
+    env.core.respond_prompt(
+        prompt.unwrap(),
+        kanso_types::PromptResponse::Credential {
+            secret: SecretString::new("pw"),
+            remember: true,
+        },
+    );
+    env.wait_until("tab connected", || {
+        env.core.session_info(tab).map(|i| i.state) == Some(SessionState::Connected)
+    });
+    assert_eq!(env.secrets.get(&secret).unwrap().unwrap().expose(), "pw");
 }

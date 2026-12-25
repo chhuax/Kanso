@@ -419,7 +419,11 @@ impl Handler for TestHandler {
                 Auth::Accept
             });
         }
-        Ok(Auth::reject())
+        // russh 默认把被拒的方法从可用列表里去掉；OpenSSH 会保留，允许再试。
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(self.policy.methods.clone()),
+            partial_success: false,
+        })
     }
 
     async fn auth_publickey_offered(

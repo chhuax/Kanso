@@ -433,15 +433,12 @@ impl SessionHost for HostAdapter {
 
 /// 把一个 SSH Profile 的连接目标转成链上一跳的连接参数。
 fn hop_spec(id: ProfileId, name: &str, t: &kanso_types::profile::SshTarget) -> ConnectSpec {
-    let (auth, secret_kind) = match t.auth {
-        ProfileAuthMethod::Password => (SshAuthMethod::Password, Some(SecretKind::Password)),
-        ProfileAuthMethod::PrivateKey => (
-            SshAuthMethod::PublicKey {
-                path: t.private_key_path.clone().unwrap_or_default(),
-            },
-            Some(SecretKind::KeyPassphrase),
-        ),
-        ProfileAuthMethod::Agent => (SshAuthMethod::Agent, None),
+    let auth = match t.auth {
+        ProfileAuthMethod::Password => SshAuthMethod::Password,
+        ProfileAuthMethod::PrivateKey => SshAuthMethod::PublicKey {
+            path: t.private_key_path.clone().unwrap_or_default(),
+        },
+        ProfileAuthMethod::Agent => SshAuthMethod::Agent,
     };
     ConnectSpec {
         profile: id,
@@ -453,7 +450,6 @@ fn hop_spec(id: ProfileId, name: &str, t: &kanso_types::profile::SshTarget) -> C
         },
         user: t.user.trim().to_owned(),
         auth,
-        secret_kind,
         keepalive: t.keepalive.clone(),
     }
 }
