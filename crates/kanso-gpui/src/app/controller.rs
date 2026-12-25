@@ -398,8 +398,15 @@ impl<B: AppBackend + Clone> AppController<B> {
     }
 
     /// 接管 MCP 已打开的标签，保持前台会话与输入焦点。
+    ///
+    /// 接管之前的 `TerminalDirty` 因为没有标签而被丢弃，核心在取帧之前又不会再发，
+    /// 所以这里记为变脏，由视图挂上终端后补取一次。
     pub fn adopt_mcp_session(&mut self, id: SessionId) -> bool {
-        self.adopt(id, None, None, false)
+        let adopted = self.adopt(id, None, None, false);
+        if adopted {
+            self.dirty.mark(id);
+        }
+        adopted
     }
 
     /// 设置或清除标签的自定义名，并同步通知核心（MCP 等处看到同一标题）。
@@ -846,6 +853,20 @@ mod tests {
         assert!(!c.adopt_mcp_session(opened));
     }
 
+    /// 标签挂上界面之前的画面通知会被丢弃，而核心在取帧之前不会再发：接管时必须补取一次，
+    /// 否则 MCP 打开的标签一直空白。
+    #[test]
+    fn mcp_adoption_pulls_the_frame_whose_event_was_dropped() {
+        let (mut c, backend) = controller();
+        let opened = backend
+            .open_session(OpenTarget::DefaultLocalShell, GRID)
+            .unwrap();
+        c.handle_event(CoreEvent::TerminalDirty { session: opened });
+        assert_eq!(c.take_dirty(), vec![], "还没有标签，通知被丢弃");
+        assert!(c.adopt_mcp_session(opened));
+        assert_eq!(c.take_dirty(), vec![opened]);
+    }
+
     #[test]
     fn dirty_events_coalesce_and_are_taken_once_per_frame() {
         let (mut c, _) = controller();
@@ -1043,6 +1064,7 @@ mod tests {
                     text: "code".into(),
                     echo: false,
                 }],
+                requester: None,
             },
         }
     }

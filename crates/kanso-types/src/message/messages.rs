@@ -596,6 +596,8 @@ messages! {
     UiAcceptNewKeyAndConnect = "ui-accept-new-key-and-connect" {},
     /// GPUI 界面文字：需要验证
     UiVerificationRequired = "ui-verification-required" {},
+    /// 验证码对话框：说明这次登录是哪个 AI 工具通过 MCP 发起的。
+    UiPromptRequester = "ui-prompt-requester" { client: String, user: String },
     /// GPUI 界面文字：继续
     UiContinue = "ui-continue" {},
     /// GPUI 界面文字：需要私钥口令

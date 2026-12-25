@@ -58,6 +58,8 @@ pub enum PromptRequest {
         preamble: Vec<String>,
         /// 本轮问题。
         questions: Vec<KbdQuestion>,
+        /// 发起连接的 MCP 客户端名称（客户端自报，只用于显示）；用户自己打开的连接为 `None`。
+        requester: Option<String>,
     },
     /// 凭据缺失或读取失败时向用户询问（store-import.md §2）。
     Credential {

@@ -23,7 +23,9 @@ use kanso_types::profile::{
     AuthMethod, EncodingLabel, Profile, ProfileKind, SshProfile, SshTarget,
 };
 use kanso_types::secret::SecretString;
-use kanso_types::{CoreEvent, GridSize, Message, ProfileId, SessionId};
+use kanso_types::{
+    CoreEvent, GridSize, Message, ProfileId, PromptRequest, PromptResponse, SessionId,
+};
 use russh::MethodKind;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -326,6 +328,16 @@ impl Env {
             .unwrap()
     }
 
+    /// MCP 发起连接，验证码对话框出现后按 `response` 回答。
+    fn connect_and_respond(&self, response: PromptResponse) -> McpConnectOutcome {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                self.core.respond_prompt(self.wait_kbd_prompt(), response);
+            });
+            self.connect(ConnectMode::NonInteractive).unwrap()
+        })
+    }
+
     fn save_otp_key(&self) {
         self.rt
             .block_on(self.core.set_credential(
@@ -347,7 +359,7 @@ impl Env {
             found = self.events().iter().find_map(|e| match e {
                 CoreEvent::Prompt {
                     prompt,
-                    request: kanso_types::PromptRequest::KeyboardInteractive { .. },
+                    request: PromptRequest::KeyboardInteractive { .. },
                     ..
                 } => Some(*prompt),
                 _ => None,
@@ -552,8 +564,68 @@ fn non_interactive_missing_password_needs_user_without_prompting() {
 }
 
 #[test]
-fn non_interactive_keyboard_interactive_needs_user() {
+fn mcp_asks_for_the_code_in_kanso_and_then_connects() {
     let env = Env::new(kbd_server());
+    env.trust_server();
+    let r = env.connect_and_respond(PromptResponse::Answers(vec!["123456".into()]));
+    assert!(matches!(
+        r,
+        McpConnectOutcome::Connected {
+            borrowed: false,
+            ..
+        }
+    ));
+    assert_eq!(env.kbd_answers(), [["123456"]]);
+    let requester = env.events().iter().find_map(|e| match e {
+        CoreEvent::Prompt {
+            request: PromptRequest::KeyboardInteractive { requester, .. },
+            ..
+        } => Some(requester.clone()),
+        _ => None,
+    });
+    assert_eq!(requester, Some(Some("test".into())), "要写明是谁发起的");
+}
+
+#[test]
+fn mcp_needs_user_when_the_code_dialog_is_cancelled() {
+    let env = Env::new(kbd_server());
+    env.trust_server();
+    assert_eq!(
+        env.connect_and_respond(PromptResponse::Cancel),
+        McpConnectOutcome::NeedsUser(UserNeed::KeyboardInteractive)
+    );
+    assert!(env.kbd_answers().is_empty());
+}
+
+/// AI 工具放弃调用（超时、取消）后，对话框不能留在界面上。
+#[test]
+fn abandoned_mcp_connect_dismisses_the_code_dialog() {
+    let env = Env::new(kbd_server());
+    env.trust_server();
+    let prompt = env.rt.block_on(async {
+        let connect = env
+            .core
+            .mcp_connect(env.profile.id, ConnectMode::NonInteractive, "test");
+        let shown = async { tokio::task::block_in_place(|| env.wait_kbd_prompt()) };
+        tokio::select! {
+            biased;
+            r = connect => panic!("不该有结果：{r:?}"),
+            id = shown => id,
+        }
+    });
+    env.wait_until("prompt dismissed", || {
+        env.events()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::PromptDismissed { prompt: p } if *p == prompt))
+    });
+}
+
+/// 只问账户密码的 keyboard-interactive：不替 AI 向用户要密码。
+#[test]
+fn mcp_never_asks_for_an_account_password() {
+    let mut cfg = kbd_server();
+    cfg.policy.kbd = vec![KbdRoundSpec::question("Password: ", false)];
+    let env = Env::new(cfg);
     env.trust_server();
     assert_eq!(
         env.connect(ConnectMode::NonInteractive).unwrap(),
@@ -1082,14 +1154,10 @@ fn mcp_connects_after_the_user_approves_and_names_the_client() {
 }
 
 #[test]
-fn mcp_needs_user_when_denied_or_without_a_key() {
+fn mcp_does_not_ask_again_after_the_system_dialog_is_denied() {
     let env = Env::new(otp_server(1));
     env.trust_server();
     let need = McpConnectOutcome::NeedsUser(UserNeed::KeyboardInteractive);
-    // 没设置密钥：不弹系统验证框。
-    assert_eq!(env.connect(ConnectMode::NonInteractive).unwrap(), need);
-    assert!(env.vault.reasons.lock().unwrap().is_empty());
-
     env.save_otp_key();
     *env.vault.user.lock().unwrap() = User::Denies;
     assert_eq!(env.connect(ConnectMode::NonInteractive).unwrap(), need);

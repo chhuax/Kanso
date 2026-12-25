@@ -36,8 +36,8 @@ pub struct KbdRound {
 }
 
 impl KbdRound {
-    /// 转成 core 向 UI 发出的请求。
-    pub fn into_prompt_request(self) -> PromptRequest {
+    /// 转成 core 向 UI 发出的请求。`requester`：发起连接的 MCP 客户端名称。
+    pub fn into_prompt_request(self, requester: Option<String>) -> PromptRequest {
         PromptRequest::KeyboardInteractive {
             endpoint: self.endpoint,
             user: self.user,
@@ -45,6 +45,7 @@ impl KbdRound {
             instruction: self.instruction,
             preamble: self.preamble,
             questions: self.questions,
+            requester,
         }
     }
 }

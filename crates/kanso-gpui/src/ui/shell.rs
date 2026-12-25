@@ -402,6 +402,7 @@ impl ShellView {
         let mcp_tabs = cx.subscribe_in(&this.mcp, window, |this, _, ev: &TabOpened, window, cx| {
             if this.ctl.adopt_mcp_session(ev.0) {
                 this.attach_session(ev.0, window, cx);
+                this.pull_dirty_frames(cx);
                 cx.notify();
             }
         });
@@ -584,6 +585,14 @@ impl ShellView {
 
     // ---- 核心事件 ----
 
+    fn pull_dirty_frames(&mut self, cx: &mut Context<Self>) {
+        for id in self.ctl.take_dirty() {
+            if let Some(t) = self.terminals.get(&id) {
+                t.update(cx, |t, cx| t.pull_frame(cx));
+            }
+        }
+    }
+
     fn on_core_events(
         &mut self,
         batch: Vec<CoreEvent>,
@@ -598,11 +607,7 @@ impl ShellView {
         }
         self.git_after_events(&git_sessions, cx);
         if fx.terminal {
-            for id in self.ctl.take_dirty() {
-                if let Some(t) = self.terminals.get(&id) {
-                    t.update(cx, |t, cx| t.pull_frame(cx));
-                }
-            }
+            self.pull_dirty_frames(cx);
             self.completion_refresh(window, cx);
         }
         self.sync_agents(cx);

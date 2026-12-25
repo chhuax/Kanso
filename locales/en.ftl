@@ -620,6 +620,7 @@ ui-previously-recorded-at = Previously recorded at
 ui-accept-new-key-and-connect = Accept New Key and Connect
 
 ui-verification-required = Verification Required
+ui-prompt-requester = { $client } wants to sign in as { $user } through MCP. This name is reported by the tool itself. If you didn’t ask for this, cancel.
 
 ui-continue = Continue
 

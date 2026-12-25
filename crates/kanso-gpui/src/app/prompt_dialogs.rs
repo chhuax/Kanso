@@ -86,6 +86,12 @@ fn keyboard_interactive_spec(m: &KeyboardInteractivePrompt) -> DialogSpec {
         .clone()
         .unwrap_or_else(|| label(Message::UiVerificationRequired {}).to_owned());
     let mut spec = DialogSpec::new(&title).text(&target_text(&m.target));
+    if let Some(client) = &m.requester {
+        spec = spec.text(&t(&Message::UiPromptRequester {
+            client: client.clone(),
+            user: m.user.clone(),
+        }));
+    }
     if let Some(instruction) = &m.instruction {
         spec = spec.text(instruction);
     }
@@ -281,6 +287,26 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_names_the_client_that_asked() {
+        let request = |requester| PromptRequest::KeyboardInteractive {
+            endpoint: endpoint(&[]),
+            user: "ops".into(),
+            name: String::new(),
+            instruction: String::new(),
+            preamble: vec![],
+            questions: vec![KbdQuestion {
+                text: "Code: ".into(),
+                echo: false,
+            }],
+            requester,
+        };
+        let body = |r| format!("{:?}", spec_for(&dialog(request(r))).unwrap().body);
+        let mcp = body(Some("codex".into()));
+        assert!(mcp.contains("codex") && mcp.contains("MCP") && mcp.contains("ops"));
+        assert!(!body(None).contains("MCP"));
+    }
+
+    #[test]
     fn keyboard_interactive_answers_follow_question_order() {
         let d = dialog(PromptRequest::KeyboardInteractive {
             endpoint: endpoint(&[]),
@@ -298,6 +324,7 @@ mod tests {
                     echo: false,
                 },
             ],
+            requester: None,
         });
         let spec = spec_for(&d).unwrap();
         assert_eq!(spec.title, "二次验证");

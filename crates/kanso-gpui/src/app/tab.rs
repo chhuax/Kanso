@@ -259,7 +259,7 @@ impl TabPresentation {
     /// - 已改名：保留上下文——SSH / SFTP 显示原会话名（与自定义名不同时）；
     ///   本地显示当前目录，在仓库里时连同分支一并显示（`~/work · main`）。
     pub fn subtitle(item: &TabItem, home_dir: &str) -> Option<String> {
-        if let Some(custom) = item.custom_title.as_deref().filter(|s| !s.is_empty()) {
+        if item.custom_title.as_deref().is_some_and(|s| !s.is_empty()) {
             return match item.kind {
                 TabKind::Local => {
                     let dir = item
@@ -275,9 +275,7 @@ impl TabPresentation {
                         (None, None) => None,
                     }
                 }
-                TabKind::Ssh | TabKind::Sftp => {
-                    (!item.name.is_empty() && item.name != custom).then(|| item.name.clone())
-                }
+                TabKind::Ssh | TabKind::Sftp => Self::renamed_from(item).map(str::to_owned),
             };
         }
         if item.kind != TabKind::Local {
@@ -287,6 +285,22 @@ impl TabPresentation {
             .as_deref()
             .filter(|b| !b.is_empty())
             .map(str::to_owned)
+    }
+
+    /// 改过名的 SSH / SFTP 标签原来的会话名；没改名或与自定义名相同为 `None`。
+    pub fn renamed_from(item: &TabItem) -> Option<&str> {
+        let custom = item.custom_title.as_deref().filter(|s| !s.is_empty())?;
+        (item.kind != TabKind::Local && !item.name.is_empty() && item.name != custom)
+            .then_some(item.name.as_str())
+    }
+
+    /// 状态文字作副标题时，改过名的远程标签把原会话名放在前面：
+    /// 自定义名可能是 AI 工具起的，只看它认不出连的是哪台。
+    pub fn state_subtitle(item: &TabItem, state: String) -> String {
+        match Self::renamed_from(item) {
+            Some(name) => format!("{name} · {state}"),
+            None => state,
+        }
     }
 
     /// 悬停时的快捷键提示：前 9 个是 `Ctrl+1`–`Ctrl+9` 的数字，之后是序号。返回要显示的数字文字，
@@ -710,9 +724,14 @@ mod tests {
             TabPresentation::subtitle(&s, "/Users/a").as_deref(),
             Some("prod")
         );
+        // 有状态要显示时，原会话名仍然保留。
+        let state = |t: &TabItem| TabPresentation::state_subtitle(t, "运行中".into());
+        assert_eq!(state(&s), "prod · 运行中");
         // 与原会话名相同时不重复显示副标题。
         s.custom_title = Some("prod".into());
         assert_eq!(TabPresentation::subtitle(&s, "/Users/a"), None);
+        assert_eq!(state(&s), "运行中");
+        assert_eq!(state(&t), "运行中", "本地标签只显示状态");
     }
 
     #[test]
