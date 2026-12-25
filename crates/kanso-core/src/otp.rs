@@ -125,6 +125,19 @@ pub(crate) fn asks_for_code(round: &KbdRound) -> bool {
             .any(|w| matches!(*w, "mfa" | "otp" | "totp" | "2fa"))
 }
 
+/// 这一轮里有没有在要账户密码（一次性密码、动态密码不算）。
+pub(crate) fn asks_for_password(round: &KbdRound) -> bool {
+    round.questions.iter().any(|q| {
+        let text = q.text.to_lowercase();
+        ["password", "passphrase", "密码", "口令"]
+            .iter()
+            .any(|w| text.contains(w))
+            && !["one-time", "one time", "otp", "一次性", "动态"]
+                .iter()
+                .any(|w| text.contains(w))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use kanso_types::message::Endpoint;
@@ -204,6 +217,23 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn tells_account_passwords_from_one_time_passwords() {
+        for q in ["Password: ", "(u@h) Password:", "请输入密码："] {
+            assert!(asks_for_password(&round("", &[q])), "{q}");
+        }
+        for q in [
+            "One-time password: ",
+            "OTP Password:",
+            "动态密码：",
+            "Code: ",
+            "Passcode: ",
+        ] {
+            assert!(!asks_for_password(&round("", &[q])), "{q}");
+        }
+        assert!(asks_for_password(&round("", &["Code: ", "Password: "])));
     }
 
     #[test]

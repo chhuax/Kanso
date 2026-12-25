@@ -22,10 +22,11 @@ use kanso_types::mcp::{McpAccess, McpAuditDispatch as AuditDispatch, McpAuditEnt
 use kanso_types::profile::{Profile, ProfileKind, SessionKind};
 use kanso_types::{GridSize, ProfileId, SessionId};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+    Implementation, InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -438,7 +439,7 @@ pub(super) struct OpenTabParams {
     #[schemars(description = "Session id, as returned by kanso_list_sessions.")]
     session: String,
     #[schemars(
-        description = "Optional custom title for the newly opened tab (blank restores the default title)."
+        description = "Custom title for the newly opened tab. Leave it out unless the user asked for a specific title: by default the tab shows the session name the user chose and recognizes."
     )]
     title: Option<String>,
 }
@@ -821,7 +822,7 @@ impl KansoHandler {
 
     /// 取得无界面会话并执行 `op`，整个过程可被中断（连接取消、客户端取消、总开关、降级）。
     /// 租约随 future 一起释放，被中断时也不会留下"进行中"的计数。
-    /// 连接方式依据会话**当前的级别**而不是工具是否只读：只读 → 只复用，完全 → 可新建但不提问（spec/mcp.md §2.4）。
+    /// 连接方式依据会话**当前的级别**而不是工具是否只读：只读 → 只复用，完全 → 可新建，只为验证码提问（spec/mcp.md §2.4）。
     async fn run_remote<T, Fut>(
         &self,
         call: &mut RemoteCall,
@@ -1343,9 +1344,13 @@ impl KansoHandler {
     #[tool(
         name = "kanso_open_tab",
         description = "Open a new terminal tab for a saved session and return its tab id once \
-            the connection is up (or failed). The tab is placed in the frontmost window without \
+            the connection is up (or failed). Use it for work that needs an interactive \
+            terminal (for example a bastion host whose menu leads to the real server) or that \
+            the user wants to watch; for single commands on the session's own server use \
+            kanso_exec, which needs no tab. The tab is placed in the frontmost window without \
             taking focus. An existing authenticated connection is reused; otherwise Kanso \
-            connects without ever prompting the user (NEEDS_USER if a person is needed). Local \
+            connects, asking the user in Kanso for a verification code if the server wants one \
+            (this can take minutes; NEEDS_USER if they decline or anything else is needed). Local \
             sessions can be opened too. Needs full access. The tab can later be closed with \
             kanso_close_tab by this client only; after this client disconnects it becomes an \
             ordinary tab.",
@@ -1452,8 +1457,9 @@ impl KansoHandler {
             login shell as is; no PTY is allocated. Timeout default 60 s (1-600). On TIMEOUT the \
             channel is closed but the remote process may still be running; the output so far is \
             still returned. Each of stdout and stderr is capped at 256 KiB (the tail is kept). \
-            Reuses an existing connection; with full access it may open one but never prompts \
-            the user (NEEDS_USER). Needs full access.",
+            Reuses an existing connection; otherwise it opens one, asking the user in Kanso for a \
+            verification code if the server wants one (this can take minutes; NEEDS_USER if they \
+            decline or anything else is needed). Needs full access.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1952,6 +1958,17 @@ impl KansoHandler {
     }
 }
 
+impl KansoHandler {
+    /// 记下请求 `_meta` 里的客户端名称（新协议每个请求都带，可以缺省）。客户端自报、不可信。
+    fn note_client_name(&self, context: &RequestContext<RoleServer>) {
+        if let Some(info) = context.meta.client_info()
+            && info.name != self.shared.registry.client_name(self.client_id)
+        {
+            self.shared.registry.set_name(self.client_id, info.name);
+        }
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for KansoHandler {
     fn get_info(&self) -> ServerConfig {
@@ -1963,6 +1980,30 @@ impl ServerHandler for KansoHandler {
                  authorization in Kanso: sessions whose access is Off are invisible. When a \
                  call returns NEEDS_USER, ask the user to open that session in Kanso first.",
             )
+    }
+
+    /// 2026-07-28 起的协议没有 `initialize`，以 `server/discover` 开始。
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        self.note_client_name(&context);
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // 客户端可以不发 `server/discover` 直接调用工具，所以这里也要取名称。
+        self.note_client_name(&context);
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
     }
 
     async fn initialize(

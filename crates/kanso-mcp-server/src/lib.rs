@@ -72,7 +72,7 @@ pub enum McpUnavailable {
 pub struct McpClientInfo {
     /// 本次运行内唯一的客户端编号，断开指定客户端时用。
     pub id: u64,
-    /// 客户端自报名称（`clientInfo.name`）；没有时为空串，界面显示"未知客户端"。只用于显示，不可信。
+    /// 客户端自报名称（`clientInfo.name`）；没报时为启动它的程序名，再没有才是空串，界面显示"未知客户端"。只用于显示，不可信。
     pub name: String,
     /// 连接时间，Unix 毫秒。
     pub connected_at_ms: i64,

@@ -677,8 +677,14 @@ fn callbacks_follow_state_changes() {
     }
     wait_until("client gone", || f.server.clients().is_empty());
     f.server.stop();
+    let mut calls = f.rec.take();
+    // 自报名称之前先显示启动它的程序名；测试进程由谁启动不固定，只确认有名字。
+    let Call::Clients(launcher) = calls.remove(2) else {
+        panic!("expected the launcher name: {calls:?}");
+    };
+    assert!(!launcher[0].is_empty());
     assert_eq!(
-        f.rec.take(),
+        calls,
         vec![
             Call::Status(McpServerStatus::Running {
                 socket_path: socket

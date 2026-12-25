@@ -330,6 +330,7 @@ impl ShellView {
             .as_ref()
             .map(state_text)
             .or_else(|| closed.then(|| t(&Message::UiSessionDisconnected {})))
+            .map(|state| TabPresentation::state_subtitle(item, state))
             .or_else(|| TabPresentation::subtitle(item, self.ctl.home_dir()));
         let busy = item.activity.is_busy();
         let mcp_mark = self.mcp.read(cx).tab_mark(sid).map(|(active, lines)| {

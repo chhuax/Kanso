@@ -164,7 +164,12 @@ impl Registry {
     }
 
     /// 记录客户端自报的名称（`clientInfo.name`）。
+    ///
+    /// 空白名称忽略，保留已知的程序名。
     pub(super) fn set_name(&self, id: u64, name: String) {
+        if name.trim().is_empty() {
+            return;
+        }
         self.update(id, |c| c.name = name);
     }
 

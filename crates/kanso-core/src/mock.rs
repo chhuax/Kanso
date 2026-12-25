@@ -740,6 +740,7 @@ impl MockCore {
                             text: "Verification code: ".into(),
                             echo: false,
                         }],
+                        requester: None,
                     },
                 });
             }

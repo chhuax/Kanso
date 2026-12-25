@@ -98,6 +98,8 @@ pub struct KeyboardInteractivePrompt {
     pub name: Option<String>,
     /// 服务器给出的说明；空串按"没有"处理。
     pub instruction: Option<String>,
+    /// 通过 MCP 发起这次登录的客户端名称；用户自己打开的为 `None`。
+    pub requester: Option<String>,
     /// 前面无问题的轮次带过来的文字（如"推送已发送"），逐行显示。
     pub preamble: Vec<String>,
     /// 本轮输入框。
@@ -106,6 +108,7 @@ pub struct KeyboardInteractivePrompt {
 }
 
 impl KeyboardInteractivePrompt {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: &Endpoint,
         user: String,
@@ -113,6 +116,7 @@ impl KeyboardInteractivePrompt {
         instruction: String,
         preamble: Vec<String>,
         questions: Vec<KbdQuestion>,
+        requester: Option<String>,
         session_title: Option<String>,
     ) -> Self {
         KeyboardInteractivePrompt {
@@ -120,6 +124,7 @@ impl KeyboardInteractivePrompt {
             user,
             name: (!name.is_empty()).then_some(name),
             instruction: (!instruction.is_empty()).then_some(instruction),
+            requester,
             preamble,
             fields: questions
                 .iter()
@@ -284,6 +289,7 @@ impl PromptDialog {
                 instruction,
                 preamble,
                 questions,
+                requester,
             } => PromptDialog::KeyboardInteractive(KeyboardInteractivePrompt::new(
                 &endpoint,
                 user,
@@ -291,6 +297,7 @@ impl PromptDialog {
                 instruction,
                 preamble,
                 questions,
+                requester,
                 session_title,
             )),
             PromptRequest::Credential {
@@ -552,6 +559,7 @@ pub(crate) mod tests {
                     echo: true,
                 },
             ],
+            requester: None,
         }
     }
 

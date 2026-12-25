@@ -366,7 +366,7 @@ pub(super) fn needs_user(need: UserNeed) -> ToolError {
     let reason = match need {
         UserNeed::KeyboardInteractive => {
             "the server asks for keyboard-interactive authentication (a verification code, MFA, \
-             or a password prompt)"
+             or a password prompt) and it was not completed in Kanso"
         }
         UserNeed::Password => "no password is saved for this session",
         UserNeed::KeyPassphrase => "the private key is protected by a passphrase that is not saved",
@@ -376,7 +376,7 @@ pub(super) fn needs_user(need: UserNeed) -> ToolError {
     ToolError::new(
         "NEEDS_USER",
         format!(
-            "Connecting needs the user: {reason}. Kanso does not ask for passwords or codes on behalf of MCP. \
+            "Connecting needs the user: {reason}. Do not retry on your own. \
              Ask the user to open this session in Kanso first; once it is connected, call again."
         ),
     )

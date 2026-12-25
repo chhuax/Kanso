@@ -357,6 +357,13 @@ impl ShellView {
                     cx.notify();
                 },
             ));
+            // AI 工具发起的登录：用户多半在别的应用里，把窗口带到前面，否则等到超时也看不见。
+            if let kanso_gpui::app::prompts::PromptDialog::KeyboardInteractive(m) = &dialog
+                && m.requester.is_some()
+            {
+                window.activate_window();
+                cx.activate(true);
+            }
             log(&format!("显示提问对话框 {id:?}"));
             self.prompt = Some((id, dlg));
             cx.notify();

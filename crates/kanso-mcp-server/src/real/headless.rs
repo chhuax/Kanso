@@ -33,6 +33,9 @@ use super::gate::ClockFn;
 /// 自建连接最后一次使用后保留多久（spec/mcp.md §2.4）。
 pub(super) const IDLE_RELEASE: Duration = Duration::from_secs(5 * 60);
 
+/// 锁住的内容是最近一次“需要用户”的结束时刻与原因。
+type Gate = Arc<tokio::sync::Mutex<Option<(Instant, UserNeed)>>>;
+
 struct Entry {
     session: SessionId,
     /// 是否借用了用户建立的连接；借用的不计时。
@@ -58,7 +61,7 @@ pub(super) struct HeadlessManager {
     idle: Duration,
     entries: Mutex<HashMap<ProfileId, Entry>>,
     /// 每个 profile 一把互斥，见模块文档。表只增不减：profile 数量有限，条目很小。
-    profile_locks: Mutex<HashMap<ProfileId, Arc<tokio::sync::Mutex<()>>>>,
+    profile_locks: Mutex<HashMap<ProfileId, Gate>>,
     /// 条目变化（新建、释放租约）时唤醒 reaper 重算最早到期时刻。用 `notify_one`：没有等待者时
     /// 会存一个许可，所以"算完到期时刻、开始等待之前"发生的变化不会丢。
     wake: Notify,
@@ -100,7 +103,7 @@ impl HeadlessManager {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn profile_lock(&self, profile: ProfileId) -> Arc<tokio::sync::Mutex<()>> {
+    fn profile_lock(&self, profile: ProfileId) -> Gate {
         self.profile_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -120,9 +123,17 @@ impl HeadlessManager {
         client: &str,
     ) -> Result<Acquired, CoreError> {
         let gate = self.profile_lock(profile);
-        let _serial = gate.lock().await;
+        let arrived = Instant::now();
+        let mut last_need = gate.lock().await;
         if let Some(lease) = self.reuse(profile) {
             return Ok(Acquired::Lease(lease));
+        }
+        // 排队期间前一个调用刚被用户拒绝：沿用结果，不为同一批调用反复弹框。
+        if mode == ConnectMode::NonInteractive
+            && let Some((at, need)) = *last_need
+            && at > arrived
+        {
+            return Ok(Acquired::NeedsUser(need));
         }
         match self.core.mcp_connect(profile, mode, client).await? {
             McpConnectOutcome::Connected { session, borrowed } => {
@@ -143,7 +154,10 @@ impl HeadlessManager {
                 }))
             }
             McpConnectOutcome::NotConnected => Ok(Acquired::NotConnected),
-            McpConnectOutcome::NeedsUser(need) => Ok(Acquired::NeedsUser(need)),
+            McpConnectOutcome::NeedsUser(need) => {
+                *last_need = Some((Instant::now(), need));
+                Ok(Acquired::NeedsUser(need))
+            }
         }
     }
 
@@ -376,6 +390,36 @@ mod tests {
             .await;
         assert!(matches!(r, Ok(Acquired::NotConnected)));
         assert_eq!(e.manager.len(), 0, "失效条目应被移除");
+    }
+
+    /// 同一批并发调用只问用户一次：排队的沿用拒绝结果；之后的新调用照常再试。
+    #[tokio::test]
+    async fn waiting_calls_share_a_refusal_but_later_calls_retry() {
+        let e = env();
+        let gate = e.manager.profile_lock(e.web);
+        let mut held = gate.lock().await;
+        let waiting = e
+            .manager
+            .acquire(e.web, ConnectMode::NonInteractive, "test");
+        tokio::pin!(waiting);
+        // 轮询一次，让它开始排队。
+        assert!(still_waiting(waiting.as_mut()).await);
+        *held = Some((Instant::now(), UserNeed::KeyboardInteractive));
+        drop(held);
+        assert!(matches!(
+            waiting.await,
+            Ok(Acquired::NeedsUser(UserNeed::KeyboardInteractive))
+        ));
+        e.lease(ConnectMode::NonInteractive).await;
+    }
+
+    /// 轮询一次，返回是否仍在等待。
+    async fn still_waiting(fut: std::pin::Pin<&mut impl Future>) -> bool {
+        tokio::select! {
+            biased;
+            _ = fut => false,
+            () = std::future::ready(()) => true,
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

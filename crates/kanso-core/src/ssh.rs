@@ -13,11 +13,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kanso_secret::{OtpRequest, OtpVault, SecretKind, SecretRef, SecretStore};
+use kanso_secret::{OtpRequest, OtpVault, SecretError, SecretKind, SecretRef, SecretStore};
 use kanso_session::{BoxFuture, SshConnector};
 use kanso_ssh::interaction::{credential_from_response, credential_prompt_request};
 use kanso_ssh::{
@@ -199,6 +199,8 @@ pub(crate) struct OtpFill {
     pub client: Option<String>,
     /// 已经自动填过的跳：每跳最多一次，被拒绝就交给用户，避免触发账户锁定。
     pub used: Mutex<Vec<ProfileId>>,
+    /// 用户在系统验证框里点了取消。
+    pub declined: AtomicBool,
 }
 
 /// 各 Profile 最近一次用掉的验证码周期。服务器通常拒绝重复使用同一个验证码。
@@ -255,7 +257,12 @@ impl OtpFill {
         let key = tokio::task::spawn_blocking(move || request.wait())
             .await
             .ok()?
-            .inspect_err(|e| tracing::info!(error = %e, "otp key was not unlocked"))
+            .inspect_err(|e| {
+                tracing::info!(error = %e, "otp key was not unlocked");
+                if matches!(e, SecretError::AccessDenied) {
+                    self.declined.store(true, Ordering::Relaxed);
+                }
+            })
             .ok()?;
         let key = OtpKey::parse(key.expose())?;
         let now = || {
@@ -296,7 +303,7 @@ impl Interaction for CoreInteraction {
                 return Some(answers);
             }
             let r = prompts
-                .ask(Some(session), round.into_prompt_request(), Expects::Kbd)
+                .ask(Some(session), round.into_prompt_request(None), Expects::Kbd)
                 .await?;
             kanso_ssh::interaction::kbd_answers_from_response(r)
         }
@@ -362,12 +369,14 @@ impl NeedSlot {
     }
 }
 
-/// 非交互的 `Interaction`：任何需要用户输入的场合都**立即**返回 `None`（按取消处理）并记下原因。
-/// 唯一的例外是设置了 MFA 密钥的会话：由用户在系统验证框里确认后自动填写验证码。
+/// MCP 发起的连接用的 `Interaction`（spec/mcp.md §2.4）。
 ///
-/// 刻意不碰提问表：不登记提问、不发 `CoreEvent::Prompt`，MCP 不能让界面弹出任何对话框
-/// （spec/mcp.md §2.4），也不能与用户同时打开同一会话时的提问混在一起。
+/// - 验证码等 keyboard-interactive 提问：设置了 MFA 密钥的会话先走系统验证框，否则弹出验证码对话框，
+///   写明是哪个客户端要登录。用户取消或超时即放弃。
+/// - 账户密码、私钥口令：**立即**返回 `None`（按取消处理）并记下原因，不向用户提问。
 pub(crate) struct NonInteractive {
+    pub prompts: Arc<PromptTable>,
+    pub session: SessionId,
     pub slot: Arc<NeedSlot>,
     pub otp: Arc<OtpFill>,
 }
@@ -377,12 +386,25 @@ impl Interaction for NonInteractive {
         &self,
         round: KbdRound,
     ) -> impl Future<Output = Option<Vec<String>>> + Send {
+        let prompts = Arc::clone(&self.prompts);
+        let session = self.session;
         let slot = Arc::clone(&self.slot);
         let otp = Arc::clone(&self.otp);
         async move {
             // 先记下原因：等用户超时的时候这个 future 会被直接丢弃，来不及再记。
             slot.record(UserNeed::KeyboardInteractive);
-            let answers = otp.answer(&round).await;
+            let mut answers = otp.answer(&round).await;
+            // 在系统验证框里点了取消就是拒绝这次登录，不再换一个框接着问。
+            if answers.is_none()
+                && !otp.declined.load(Ordering::Relaxed)
+                && !crate::otp::asks_for_password(&round)
+            {
+                let request = round.into_prompt_request(Some(slot.client.clone()));
+                answers = prompts
+                    .ask(Some(session), request, Expects::Kbd)
+                    .await
+                    .and_then(kanso_ssh::interaction::kbd_answers_from_response);
+            }
             if answers.is_some() {
                 slot.clear_keyboard_interactive();
             }
@@ -490,7 +512,7 @@ pub(crate) struct CoreSshConnector {
     pub chain: Vec<ConnectSpec>,
     /// 第一跳的 ProxyCommand（与跳板机互斥，只能挂在最外层）。
     pub proxy_command: Option<String>,
-    /// `Some` 表示非交互连接（MCP）：不提问、不自动信任未知主机密钥，需要人参与的原因记入这个槽。
+    /// `Some` 表示 MCP 发起的连接：只为验证码提问、不自动信任未知主机密钥，需要人参与的原因记入这个槽。
     /// 跳板链的每一跳共用同一个槽与同一套规则。
     pub non_interactive: Option<Arc<NeedSlot>>,
 }
@@ -613,10 +635,13 @@ impl SshConnector for CoreSshConnector {
                 hops: me.chain.iter().map(|s| s.profile).collect(),
                 client: me.non_interactive.as_ref().map(|s| s.client.clone()),
                 used: Mutex::default(),
+                declined: AtomicBool::new(false),
             });
             let chained = match &me.non_interactive {
                 Some(slot) => {
                     let interaction = NonInteractive {
+                        prompts: Arc::clone(&me.prompts),
+                        session,
                         slot: Arc::clone(slot),
                         otp,
                     };
@@ -768,6 +793,7 @@ mod tests {
             hops: vec![profile],
             client: Some("test".into()),
             used: Mutex::default(),
+            declined: AtomicBool::new(false),
         })
     }
 
@@ -776,6 +802,8 @@ mod tests {
     async fn timed_out_system_dialog_still_reports_that_the_user_is_needed() {
         let slot = Arc::new(NeedSlot::new("test"));
         let interaction = NonInteractive {
+            prompts: table().0,
+            session: SessionId::from_raw(1),
             slot: Arc::clone(&slot),
             otp: otp_fill(ProfileId::new()),
         };
