@@ -331,8 +331,6 @@ pub(crate) struct ConnectSpec {
     pub endpoint: Endpoint,
     pub user: String,
     pub auth: AuthMethod,
-    /// 要从凭据存储读取的凭据种类；agent 认证不读。
-    pub secret_kind: Option<SecretKind>,
     /// 这一跳的保活配置（每跳用它自己 Profile 的配置）。
     pub keepalive: KeepaliveConfig,
 }
@@ -364,8 +362,7 @@ pub(crate) struct CoreSshConnector {
 impl CoreSshConnector {
     /// 读某一跳已保存的凭据。读失败当作没保存过（`SecretStore` 的约定、store-import.md §2）：
     /// 之后认证流程会向用户提问。
-    async fn load_saved(&self, spec: &ConnectSpec) -> Option<SecretString> {
-        let kind = spec.secret_kind?;
+    async fn load_saved(&self, spec: &ConnectSpec, kind: SecretKind) -> Option<SecretString> {
         let secrets = Arc::clone(&self.secrets);
         let r = SecretRef {
             profile: spec.profile,
@@ -444,11 +441,13 @@ impl SshConnector for CoreSshConnector {
             };
             let mut hops = Vec::with_capacity(me.chain.len());
             for (i, spec) in me.chain.iter().enumerate() {
-                let saved = me.load_saved(spec).await;
-                let (saved_password, saved_passphrase) = match spec.secret_kind {
-                    Some(SecretKind::Password) => (saved, None),
-                    Some(SecretKind::KeyPassphrase) => (None, saved),
-                    None => (None, None),
+                // 私钥与 agent 认证也读密码：它们失败后会回退到密码（ssh.md §4.1）。
+                let saved_password = me.load_saved(spec, SecretKind::Password).await;
+                let saved_passphrase = match spec.auth {
+                    AuthMethod::PublicKey { .. } => {
+                        me.load_saved(spec, SecretKind::KeyPassphrase).await
+                    }
+                    AuthMethod::Password | AuthMethod::Agent => None,
                 };
                 hops.push(HopParams {
                     name: spec.name.clone(),

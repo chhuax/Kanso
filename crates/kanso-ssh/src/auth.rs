@@ -181,7 +181,8 @@ pub(crate) async fn authenticate<I: Interaction>(
     let mut password_for_kbd: Option<SecretString> = None;
     let attempt = match ctx.method {
         AuthMethod::Password => {
-            let (a, pw) = try_password(handle, ctx, pending, &mut remember).await?;
+            let (a, pw) =
+                try_password(handle, ctx, ctx.saved_password, pending, &mut remember).await?;
             password_for_kbd = pw;
             a
         }
@@ -210,11 +211,22 @@ pub(crate) async fn authenticate<I: Interaction>(
         && pending.remaining.contains(&MethodKind::Password)
     {
         fell_back_to_password = true;
-        let (attempt, _) = try_password(handle, ctx, pending, &mut remember).await?;
-        pending = match attempt {
-            Attempt::Success => return Ok(remember),
-            Attempt::Failed(p) => p,
-        };
+        // 保存的密码被拒（多半是改过密码）时再向用户要一次：私钥 / agent 会话的编辑界面
+        // 没有密码栏，不问的话用户没有办法更新它。
+        for saved in [ctx.saved_password, None] {
+            let (attempt, _) = try_password(handle, ctx, saved, pending, &mut remember).await?;
+            pending = match attempt {
+                Attempt::Success => return Ok(remember),
+                Attempt::Failed(p) => p,
+            };
+            if saved.is_none()
+                || pending.partial
+                || handle.is_closed()
+                || !pending.remaining.contains(&MethodKind::Password)
+            {
+                break;
+            }
+        }
         // 密码通过但还要第二因素（partial success）时，服务器可能接着给 keyboard-interactive。
         if !handle.is_closed() && pending.remaining.contains(&MethodKind::KeyboardInteractive) {
             keyboard_interactive(handle, ctx, None).await?;
@@ -270,10 +282,11 @@ fn may_offer(pending: &Pending, kind: MethodKind) -> bool {
 async fn try_password<I: Interaction>(
     handle: &mut Handle<ClientHandler>,
     ctx: &AuthContext<'_, I>,
+    saved: Option<&SecretString>,
     pending: Pending,
     remember: &mut Vec<RememberedCredential>,
 ) -> Result<(Attempt, Option<SecretString>), SshError> {
-    let saved = ctx.saved_password.cloned();
+    let saved = saved.cloned();
     if !may_offer(&pending, MethodKind::Password) {
         // 服务器没有 password 方法（常见于只给 keyboard-interactive 的设备）：
         // 直接发 password 只会白白消耗一次尝试。
