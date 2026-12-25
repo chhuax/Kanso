@@ -36,8 +36,13 @@ pub struct KbdRound {
 }
 
 impl KbdRound {
-    /// 转成 core 向 UI 发出的请求。`requester`：发起连接的 MCP 客户端名称。
-    pub fn into_prompt_request(self, requester: Option<String>) -> PromptRequest {
+    /// 转成 core 向 UI 发出的请求。`requester`：发起连接的 MCP 客户端名称；
+    /// `can_unlock_otp`：是否提供“用已保存的 MFA 密钥填写”。
+    pub fn into_prompt_request(
+        self,
+        requester: Option<String>,
+        can_unlock_otp: bool,
+    ) -> PromptRequest {
         PromptRequest::KeyboardInteractive {
             endpoint: self.endpoint,
             user: self.user,
@@ -46,6 +51,7 @@ impl KbdRound {
             preamble: self.preamble,
             questions: self.questions,
             requester,
+            can_unlock_otp,
         }
     }
 }

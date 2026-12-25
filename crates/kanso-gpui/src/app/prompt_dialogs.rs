@@ -22,6 +22,8 @@ pub const BTN_CANCEL: &str = "cancel";
 pub const BTN_ACCEPT: &str = "accept";
 /// 继续（keyboard-interactive）。
 pub const BTN_CONTINUE: &str = "continue";
+/// 用已保存的 MFA 密钥填写。
+pub const BTN_UNLOCK_OTP: &str = "unlock-otp";
 /// 连接并保存凭据。
 pub const BTN_SAVE: &str = "save";
 /// 仅连接，不保存凭据。
@@ -128,11 +130,17 @@ fn keyboard_interactive_spec(m: &KeyboardInteractivePrompt) -> DialogSpec {
             InputSpec::new(&id, label)
         });
     }
-    spec.button(ButtonSpec::secondary(BTN_CANCEL, label(Message::UiCancel {})).cancel())
-        .button(ButtonSpec::primary(
-            BTN_CONTINUE,
-            label(Message::UiContinue {}),
-        ))
+    spec = spec.button(ButtonSpec::secondary(BTN_CANCEL, label(Message::UiCancel {})).cancel());
+    if m.can_unlock_otp {
+        spec = spec.button(ButtonSpec::secondary(
+            BTN_UNLOCK_OTP,
+            label(Message::UiOtpUnlockHello {}),
+        ));
+    }
+    spec.button(ButtonSpec::primary(
+        BTN_CONTINUE,
+        label(Message::UiContinue {}),
+    ))
 }
 
 fn credential_spec(m: &CredentialPrompt) -> DialogSpec {
@@ -187,6 +195,9 @@ pub fn response_for(dialog: &PromptDialog, result: &DialogResult) -> PromptRespo
                 })
                 .collect(),
         ),
+        (PromptDialog::KeyboardInteractive(m), BTN_UNLOCK_OTP) if m.can_unlock_otp => {
+            PromptResponse::UnlockOtp
+        }
         (PromptDialog::Credential(_), BTN_SAVE | BTN_ONCE) => PromptResponse::Credential {
             secret: SecretString::new(result.value("secret").unwrap_or_default().to_owned()),
             remember: button == BTN_SAVE,
@@ -320,6 +331,7 @@ mod tests {
                 echo: false,
             }],
             requester,
+            can_unlock_otp: false,
         };
         let body = |r| format!("{:?}", spec_for(&dialog(request(r))).unwrap().body);
         let mcp = body(Some("codex".into()));
@@ -335,6 +347,33 @@ mod tests {
             host: "h:22".into(),
         });
         assert!(reason.contains(unknown), "{reason}");
+    }
+
+    #[test]
+    fn otp_unlock_button_appears_only_when_offered() {
+        let d = |can_unlock_otp| {
+            dialog(PromptRequest::KeyboardInteractive {
+                endpoint: endpoint(&[]),
+                user: "ops".into(),
+                name: String::new(),
+                instruction: String::new(),
+                preamble: vec![],
+                questions: vec![KbdQuestion {
+                    text: "Code: ".into(),
+                    echo: false,
+                }],
+                requester: Some("codex".into()),
+                can_unlock_otp,
+            })
+        };
+        let has_button = |d: PromptDialog| {
+            let spec = spec_for(&d).unwrap();
+            spec.buttons.iter().any(|b| b.id == BTN_UNLOCK_OTP)
+        };
+        assert!(has_button(d(true)) && !has_button(d(false)));
+        let clicked = result(Some(BTN_UNLOCK_OTP), &[("f0", "", true)]);
+        assert_eq!(response_for(&d(true), &clicked), PromptResponse::UnlockOtp);
+        assert_eq!(response_for(&d(false), &clicked), PromptResponse::Cancel);
     }
 
     #[test]
@@ -356,6 +395,7 @@ mod tests {
                 },
             ],
             requester: None,
+            can_unlock_otp: false,
         });
         let spec = spec_for(&d).unwrap();
         assert_eq!(spec.title, "二次验证");

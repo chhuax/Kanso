@@ -324,6 +324,8 @@ messages! {
     UiOtpKeyRemove = "ui-otp-key-remove" {},
     /// GPUI 会话页面：撤销移除 MFA 密钥。
     UiOtpKeyKeep = "ui-otp-key-keep" {},
+    /// 验证码对话框的按钮：用 Windows Hello 确认后自动填写。
+    UiOtpUnlockHello = "ui-otp-unlock-hello" {},
     /// GPUI 会话页面：跳板机。
     UiJumpHost = "ui-jump-host" {},
     /// GPUI 会话页面：编码。

@@ -1065,6 +1065,7 @@ mod tests {
                     echo: false,
                 }],
                 requester: None,
+                can_unlock_otp: false,
             },
         }
     }

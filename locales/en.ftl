@@ -210,6 +210,7 @@ ui-otp-key-saved = Set. Leave empty to keep it
 ui-otp-key-will-remove = Will be removed when you save
 ui-otp-key-remove = Remove
 ui-otp-key-keep = Undo
+ui-otp-unlock-hello = Fill with Windows Hello
 ui-local-shell = Shell
 ui-shell-default = System default
 ui-shell-custom = Custom command

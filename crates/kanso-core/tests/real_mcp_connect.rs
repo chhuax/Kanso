@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use kanso_core::mcp::{ConnectMode, McpConnectOutcome, UserNeed, WaitLimits};
@@ -61,6 +61,8 @@ struct FakeVault {
     user: std::sync::Mutex<User>,
     reasons: std::sync::Mutex<Vec<Message>>,
     cancelled: Arc<AtomicUsize>,
+    /// 像 Windows Hello 那样，系统验证框里写不了说明。
+    hides_reason: AtomicBool,
 }
 
 struct FakeRequest {
@@ -83,6 +85,10 @@ impl OtpVault for FakeVault {
             sealed,
             cancelled: self.cancelled.clone(),
         })
+    }
+
+    fn shows_reason(&self) -> bool {
+        !self.hides_reason.load(Ordering::SeqCst)
     }
 }
 
@@ -1163,4 +1169,30 @@ fn mcp_does_not_ask_again_after_the_system_dialog_is_denied() {
     assert_eq!(env.connect(ConnectMode::NonInteractive).unwrap(), need);
     env.assert_no_prompts();
     assert!(env.kbd_answers().is_empty());
+}
+
+/// 系统验证框写不了是谁要登录时，先弹 Kanso 的框说明，用户点了按钮才弹系统框。
+#[test]
+fn mcp_explains_first_when_the_system_dialog_cannot() {
+    let env = Env::new(otp_server(1));
+    env.trust_server();
+    env.save_otp_key();
+    env.vault.hides_reason.store(true, Ordering::SeqCst);
+    let r = env.connect_and_respond(PromptResponse::UnlockOtp);
+    assert!(matches!(r, McpConnectOutcome::Connected { .. }));
+    assert!(is_code(&env.kbd_answers()[0]));
+    assert_eq!(env.vault.reasons.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn mcp_does_not_open_the_system_dialog_unless_asked() {
+    let env = Env::new(otp_server(1));
+    env.trust_server();
+    env.save_otp_key();
+    env.vault.hides_reason.store(true, Ordering::SeqCst);
+    assert_eq!(
+        env.connect_and_respond(PromptResponse::Cancel),
+        McpConnectOutcome::NeedsUser(UserNeed::KeyboardInteractive)
+    );
+    assert!(env.vault.reasons.lock().unwrap().is_empty());
 }

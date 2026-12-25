@@ -204,6 +204,7 @@ ui-otp-key-saved = 已设置，留空则保持不变
 ui-otp-key-will-remove = 保存后移除
 ui-otp-key-remove = 移除
 ui-otp-key-keep = 撤销
+ui-otp-unlock-hello = 用 Windows Hello 填写
 ui-local-shell = Shell
 ui-shell-default = 系统默认
 ui-shell-custom = 自定义命令

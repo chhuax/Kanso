@@ -7,11 +7,14 @@ use crate::SecretError;
 
 /// 保护 MFA 密钥的能力；平台不支持时宿主不提供，对应功能整个隐藏。
 pub trait OtpVault: Send + Sync + 'static {
-    /// 加密，不需要用户确认。返回可以写进凭据存储的文本。
+    /// 加密，返回可以写进凭据存储的文本。Windows 上要用户确认，会阻塞到有结果。
     fn seal(&self, plain: &SecretString) -> Result<SecretString, SecretError>;
 
     /// 准备一次解密；`reason` 显示在系统的验证框里。此时还不弹框。
     fn request(&self, sealed: SecretString, reason: Message) -> Box<dyn OtpRequest>;
+
+    /// 系统验证框是否显示 `reason`。不显示时，别人发起的登录要先由宿主自己说明是谁、登录哪里。
+    fn shows_reason(&self) -> bool;
 }
 
 /// 一次等待用户确认的解密。
