@@ -741,6 +741,7 @@ impl MockCore {
                             echo: false,
                         }],
                         requester: None,
+                        can_unlock_otp: false,
                     },
                 });
             }

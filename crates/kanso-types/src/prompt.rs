@@ -60,6 +60,8 @@ pub enum PromptRequest {
         questions: Vec<KbdQuestion>,
         /// 发起连接的 MCP 客户端名称（客户端自报，只用于显示）；用户自己打开的连接为 `None`。
         requester: Option<String>,
+        /// 可以用已保存的 MFA 密钥填写：显示对应按钮，用户点了就应答 [`PromptResponse::UnlockOtp`]。
+        can_unlock_otp: bool,
     },
     /// 凭据缺失或读取失败时向用户询问（store-import.md §2）。
     Credential {
@@ -98,6 +100,8 @@ pub enum PromptResponse {
     AcceptHostKey,
     /// keyboard-interactive 的答案，与问题一一对应。
     Answers(Vec<String>),
+    /// 不手动输入，改用已保存的 MFA 密钥（接着由系统验证本人）。
+    UnlockOtp,
     /// 提供凭据。
     Credential {
         /// 凭据明文。

@@ -324,6 +324,8 @@ messages! {
     UiOtpKeyRemove = "ui-otp-key-remove" {},
     /// GPUI 会话页面：撤销移除 MFA 密钥。
     UiOtpKeyKeep = "ui-otp-key-keep" {},
+    /// 验证码对话框的按钮：用 Windows Hello 确认后自动填写。
+    UiOtpUnlockHello = "ui-otp-unlock-hello" {},
     /// GPUI 会话页面：跳板机。
     UiJumpHost = "ui-jump-host" {},
     /// GPUI 会话页面：编码。
@@ -1283,6 +1285,8 @@ messages! {
     SecretStoreFailed = "secret-store-failed" { detail: String },
     /// 填写的 MFA 密钥无法识别。
     OtpKeyInvalid = "otp-key-invalid" {},
+    /// 保存 MFA 密钥时，用户没有通过系统验证（Windows Hello）。
+    OtpKeyNotConfirmed = "otp-key-not-confirmed" {},
     /// 系统验证框里的说明：用户自己登录时自动填写验证码。接在系统的“某应用正在尝试”之后。
     OtpUnlockReason = "otp-unlock-reason" { user: String, host: String },
     /// 系统验证框里的说明：AI 工具通过 MCP 发起的登录。

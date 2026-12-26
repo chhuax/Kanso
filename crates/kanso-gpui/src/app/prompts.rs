@@ -100,6 +100,8 @@ pub struct KeyboardInteractivePrompt {
     pub instruction: Option<String>,
     /// 通过 MCP 发起这次登录的客户端名称；用户自己打开的为 `None`。
     pub requester: Option<String>,
+    /// 提供“用已保存的 MFA 密钥填写”按钮。
+    pub can_unlock_otp: bool,
     /// 前面无问题的轮次带过来的文字（如"推送已发送"），逐行显示。
     pub preamble: Vec<String>,
     /// 本轮输入框。
@@ -117,6 +119,7 @@ impl KeyboardInteractivePrompt {
         preamble: Vec<String>,
         questions: Vec<KbdQuestion>,
         requester: Option<String>,
+        can_unlock_otp: bool,
         session_title: Option<String>,
     ) -> Self {
         KeyboardInteractivePrompt {
@@ -125,6 +128,7 @@ impl KeyboardInteractivePrompt {
             name: (!name.is_empty()).then_some(name),
             instruction: (!instruction.is_empty()).then_some(instruction),
             requester,
+            can_unlock_otp,
             preamble,
             fields: questions
                 .iter()
@@ -290,6 +294,7 @@ impl PromptDialog {
                 preamble,
                 questions,
                 requester,
+                can_unlock_otp,
             } => PromptDialog::KeyboardInteractive(KeyboardInteractivePrompt::new(
                 &endpoint,
                 user,
@@ -298,6 +303,7 @@ impl PromptDialog {
                 preamble,
                 questions,
                 requester,
+                can_unlock_otp,
                 session_title,
             )),
             PromptRequest::Credential {
@@ -560,6 +566,7 @@ pub(crate) mod tests {
                 },
             ],
             requester: None,
+            can_unlock_otp: false,
         }
     }
 

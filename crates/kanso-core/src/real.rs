@@ -886,7 +886,12 @@ impl RealCore {
                     }
                     otp.ok_or(CoreError::NotSupported)?
                         .seal(&secret)
-                        .map_err(secret_err)?
+                        .map_err(|e| match e {
+                            SecretError::AccessDenied => {
+                                CoreError::User(Message::OtpKeyNotConfirmed {})
+                            }
+                            e => secret_err(e),
+                        })?
                 } else {
                     secret
                 };

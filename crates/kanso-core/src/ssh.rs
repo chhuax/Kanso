@@ -50,8 +50,10 @@ impl Expects {
     fn accepts(self, r: &PromptResponse) -> bool {
         matches!(
             (self, r),
-            (Expects::Kbd, PromptResponse::Answers(_))
-                | (Expects::Credential, PromptResponse::Credential { .. })
+            (
+                Expects::Kbd,
+                PromptResponse::Answers(_) | PromptResponse::UnlockOtp
+            ) | (Expects::Credential, PromptResponse::Credential { .. })
                 | (Expects::HostKey, PromptResponse::AcceptHostKey)
                 | (Expects::SavePath, PromptResponse::SavePath(_))
                 | (Expects::Files, PromptResponse::Files(_))
@@ -216,6 +218,33 @@ impl Drop for CancelOnDrop {
 }
 
 impl OtpFill {
+    /// 系统验证框写不了是谁要登录，而这一轮又能用 MFA 密钥回答：要先弹 Kanso 自己的框说明。
+    async fn needs_own_dialog(&self, round: &KbdRound) -> bool {
+        if self.vault.as_ref().is_none_or(|v| v.shows_reason()) || !crate::otp::asks_for_code(round)
+        {
+            return false;
+        }
+        let Some(&profile) = self.hops.get(round.endpoint.via.len()) else {
+            return false;
+        };
+        if self
+            .used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&profile)
+        {
+            return false;
+        }
+        let secrets = Arc::clone(&self.secrets);
+        let key = SecretRef {
+            profile,
+            kind: SecretKind::Otp,
+        };
+        tokio::task::spawn_blocking(move || matches!(secrets.get(&key), Ok(Some(_))))
+            .await
+            .unwrap_or(false)
+    }
+
     /// 会话设置了 MFA 密钥、且这一轮确实在要验证码时，经用户在系统验证框里确认后给出答案。
     /// 其他情况（没设置、用户拒绝、解密失败）一律返回 `None`，由调用方按没有这个功能处理。
     async fn answer(&self, round: &KbdRound) -> Option<Vec<String>> {
@@ -303,7 +332,11 @@ impl Interaction for CoreInteraction {
                 return Some(answers);
             }
             let r = prompts
-                .ask(Some(session), round.into_prompt_request(None), Expects::Kbd)
+                .ask(
+                    Some(session),
+                    round.into_prompt_request(None, false),
+                    Expects::Kbd,
+                )
                 .await?;
             kanso_ssh::interaction::kbd_answers_from_response(r)
         }
@@ -393,15 +426,34 @@ impl Interaction for NonInteractive {
         async move {
             // 先记下原因：等用户超时的时候这个 future 会被直接丢弃，来不及再记。
             slot.record(UserNeed::KeyboardInteractive);
+            let ask = |can_unlock_otp| {
+                let request = round
+                    .clone()
+                    .into_prompt_request(Some(slot.client.clone()), can_unlock_otp);
+                prompts.ask(Some(session), request, Expects::Kbd)
+            };
+            if otp.needs_own_dialog(&round).await {
+                let mut response = ask(true).await;
+                if response == Some(PromptResponse::UnlockOtp) {
+                    // 没有解开（包括在系统框里点了取消）就回到手动输入，不再提供这个按钮。
+                    response = match otp.answer(&round).await {
+                        Some(answers) => Some(PromptResponse::Answers(answers)),
+                        None => ask(false).await,
+                    };
+                }
+                let answers = response.and_then(kanso_ssh::interaction::kbd_answers_from_response);
+                if answers.is_some() {
+                    slot.clear_keyboard_interactive();
+                }
+                return answers;
+            }
             let mut answers = otp.answer(&round).await;
             // 在系统验证框里点了取消就是拒绝这次登录，不再换一个框接着问。
             if answers.is_none()
                 && !otp.declined.load(Ordering::Relaxed)
                 && !crate::otp::asks_for_password(&round)
             {
-                let request = round.into_prompt_request(Some(slot.client.clone()));
-                answers = prompts
-                    .ask(Some(session), request, Expects::Kbd)
+                answers = ask(false)
                     .await
                     .and_then(kanso_ssh::interaction::kbd_answers_from_response);
             }
@@ -748,6 +800,10 @@ mod tests {
         fn request(&self, _: SecretString, _: Message) -> Box<dyn OtpRequest> {
             let (tx, rx) = std::sync::mpsc::channel();
             Box::new(IgnoredRequest(tx, Mutex::new(rx)))
+        }
+
+        fn shows_reason(&self) -> bool {
+            true
         }
     }
 

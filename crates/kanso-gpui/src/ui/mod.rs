@@ -323,6 +323,11 @@ fn build_core(args: &Args, tx: UnboundedSender<CoreEvent>) -> Result<Arc<Core>, 
             )
             .map(|v| Arc::new(v) as _);
         }
+        #[cfg(windows)]
+        {
+            platform.otp = kanso_secret::WindowsHelloVault::new(&format!("{BUNDLE_ID}.otp"))
+                .map(|v| Arc::new(v) as _);
+        }
     }
     // 交互式桌面会话里通常没有 HOME，而核心按 `$HOME/.ssh/known_hosts` 找主机密钥：用 USERPROFILE 补上。
     let env: Vec<(String, String)> = std::env::vars().collect();

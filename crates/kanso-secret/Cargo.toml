@@ -10,7 +10,9 @@ publish.workspace = true
 kanso-types.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows = { workspace = true, features = ["Security_Credentials", "Security_Cryptography_Core", "Storage_Streams"] }
+windows-future.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service.workspace = true

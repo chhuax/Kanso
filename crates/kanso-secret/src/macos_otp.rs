@@ -63,6 +63,10 @@ impl OtpVault for SecureEnclaveVault {
             reason: CString::new(reason).expect("已去掉 NUL"),
         })
     }
+
+    fn shows_reason(&self) -> bool {
+        true
+    }
 }
 
 struct Request {

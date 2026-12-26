@@ -202,6 +202,7 @@ sshconfig-import-report = { $added } added, { $updated } updated, { $jumps_added
 
 secret-store-failed = Can’t access the credential store: { $detail }
 otp-key-invalid = This MFA key isn’t valid. Paste the key or an otpauth:// link.
+otp-key-not-confirmed = The MFA key wasn’t saved because you weren’t verified.
 otp-unlock-reason = sign in to { $host } as { $user } with your verification code
 otp-unlock-reason-mcp = let { $client } (MCP) sign in to { $host } as { $user } with your verification code
 ui-otp-key = MFA Key
@@ -210,6 +211,7 @@ ui-otp-key-saved = Set. Leave empty to keep it
 ui-otp-key-will-remove = Will be removed when you save
 ui-otp-key-remove = Remove
 ui-otp-key-keep = Undo
+ui-otp-unlock-hello = Fill with Windows Hello
 ui-local-shell = Shell
 ui-shell-default = System default
 ui-shell-custom = Custom command

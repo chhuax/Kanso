@@ -27,6 +27,8 @@ mod macos_otp;
 mod otp;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_otp;
 
 #[cfg(target_os = "linux")]
 pub use linux::SecretServiceStore;
@@ -37,6 +39,8 @@ pub use macos_otp::SecureEnclaveVault;
 pub use otp::{OtpRequest, OtpVault};
 #[cfg(windows)]
 pub use windows::CredentialManagerStore;
+#[cfg(windows)]
+pub use windows_otp::WindowsHelloVault;
 
 /// 当前平台的系统凭据库实现（macOS：Keychain）。
 #[cfg(target_os = "macos")]
