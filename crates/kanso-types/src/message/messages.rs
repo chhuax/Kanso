@@ -1285,6 +1285,8 @@ messages! {
     SecretStoreFailed = "secret-store-failed" { detail: String },
     /// 填写的 MFA 密钥无法识别。
     OtpKeyInvalid = "otp-key-invalid" {},
+    /// 保存 MFA 密钥时，用户没有通过系统验证（Windows Hello）。
+    OtpKeyNotConfirmed = "otp-key-not-confirmed" {},
     /// 系统验证框里的说明：用户自己登录时自动填写验证码。接在系统的“某应用正在尝试”之后。
     OtpUnlockReason = "otp-unlock-reason" { user: String, host: String },
     /// 系统验证框里的说明：AI 工具通过 MCP 发起的登录。

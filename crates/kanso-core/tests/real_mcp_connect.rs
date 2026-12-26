@@ -73,6 +73,9 @@ struct FakeRequest {
 
 impl OtpVault for FakeVault {
     fn seal(&self, plain: &SecretString) -> Result<SecretString, SecretError> {
+        if *self.user.lock().unwrap() == User::Denies {
+            return Err(SecretError::AccessDenied);
+        }
         Ok(SecretString::new(
             plain.expose().chars().rev().collect::<String>(),
         ))
@@ -1087,6 +1090,20 @@ fn otp_key_is_validated_sealed_and_removable() {
     assert_ne!(stored.expose(), "JBSWY3DPEHPK3PXP", "不得明文保存");
 
     env.rt.block_on(env.core.remove_otp_key(id)).unwrap();
+    assert!(!env.rt.block_on(env.core.has_otp_key(id)));
+}
+
+#[test]
+fn otp_key_is_not_saved_when_the_user_is_not_verified() {
+    let env = Env::new(otp_server(1));
+    *env.vault.user.lock().unwrap() = User::Denies;
+    let id = env.profile.id;
+    let r = env.rt.block_on(env.core.set_credential(
+        id,
+        SecretKind::Otp,
+        SecretString::new("JBSWY3DPEHPK3PXP"),
+    ));
+    assert_eq!(r, Err(CoreError::User(Message::OtpKeyNotConfirmed {})));
     assert!(!env.rt.block_on(env.core.has_otp_key(id)));
 }
 

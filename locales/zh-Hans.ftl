@@ -196,6 +196,7 @@ sshconfig-import-report = 新增 { $added } 个，更新 { $updated } 个，额�
 
 secret-store-failed = 无法访问凭据存储：{ $detail }
 otp-key-invalid = MFA 密钥无效。请粘贴密钥或 otpauth:// 链接。
+otp-key-not-confirmed = 没有通过系统验证，MFA 密钥未保存。
 otp-unlock-reason = 用验证码以 { $user } 登录 { $host }
 otp-unlock-reason-mcp = 允许 { $client }（MCP）用验证码以 { $user } 登录 { $host }
 ui-otp-key = MFA 密钥
