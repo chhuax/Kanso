@@ -727,81 +727,49 @@ fn self_built_connection_is_shared_with_user_tab_and_outlives_it() {
 }
 
 #[test]
-fn opening_same_target_shares_the_connection_until_the_last_tab_closes() {
+fn opening_same_profile_twice_creates_independent_connections() {
     let env = Env::new(password_server());
     env.save_password("pw");
     let a = env.open_tab();
     let b = env.open_tab();
-    let c = env.open_profile(env.add_profile(|_| {}));
-    assert_eq!(env.server_accepted(), 1);
-    assert_eq!(env.password_auths(), 1);
-
-    env.core.close_session(a);
-    env.core.close_session(b);
-    std::thread::sleep(Duration::from_millis(300));
-    env.server.stats.with(|o| assert_eq!(o.closed, 0));
-    env.core.close_session(c);
-    env.wait_until("server sees disconnect", || {
-        env.server.stats.with(|o| o.closed == 1)
-    });
-}
-
-#[test]
-fn different_user_never_shares_the_connection() {
-    let env = Env::new(password_server());
-    env.save_password("pw");
-    env.open_tab();
-    let other = env.add_profile(|t| t.user = "tester@10.0.0.2".into());
-    // MCP 与用户打开都不能借用别的用户名的连接。
-    assert_eq!(
-        env.rt
-            .block_on(env.core.mcp_connect(other, ConnectMode::ReuseOnly, "test"))
-            .unwrap(),
-        McpConnectOutcome::NotConnected
-    );
-    env.open_profile(other);
-    assert_eq!(env.server_accepted(), 2);
-}
-
-#[test]
-fn edited_profile_does_not_reuse_the_old_target() {
-    let env = Env::new(password_server());
-    env.save_password("pw");
-    env.open_tab();
-    let mut p = env.profile.clone();
-    let ProfileKind::Ssh(ssh) = &mut p.kind else {
-        unreachable!()
-    };
-    ssh.target.user = "someone-else".into();
-    env.core.save_profile(p).unwrap();
-    env.open_tab();
-    assert_eq!(env.server_accepted(), 2);
-}
-
-#[test]
-fn mcp_borrows_connection_of_another_profile_with_same_target() {
-    let env = Env::new(password_server());
-    env.save_password("pw");
-    let tab = env.open_profile(env.add_profile(|_| {}));
-    let (h, borrowed) = env.connected(ConnectMode::ReuseOnly);
-    assert!(borrowed);
-    assert_eq!(env.server_accepted(), 1);
-    // 用户关掉标签，MCP 的借用随之结束。
-    env.core.close_session(tab);
-    assert!(env.core.mcp_session_status(h).is_none());
-}
-
-#[test]
-fn falls_back_to_a_new_connection_when_server_limits_sessions() {
-    let env = Env::new(ServerConfig {
-        max_sessions: Some(1),
-        ..password_server()
-    });
-    env.save_password("pw");
-    env.open_tab();
-    env.open_tab();
     assert_eq!(env.server_accepted(), 2);
     assert_eq!(env.password_auths(), 2);
+
+    // 复制标签仍复用原标签已认证的连接，不新建连接、不再认证。
+    let dup = env
+        .core
+        .open_session(OpenTarget::Duplicate(a), GRID)
+        .unwrap();
+    env.wait_until("duplicated tab connected", || {
+        env.core.session_info(dup).map(|i| i.state) == Some(SessionState::Connected)
+    });
+    assert_eq!(env.server_accepted(), 2);
+    assert_eq!(env.password_auths(), 2);
+
+    // 关闭一条独立连接不影响另一条；原标签和复制标签都关掉后第一条连接才断开。
+    env.core.close_session(b);
+    env.wait_until("second connection disconnects", || {
+        env.server.stats.with(|o| o.closed == 1)
+    });
+    env.core.close_session(a);
+    std::thread::sleep(Duration::from_millis(300));
+    env.server.stats.with(|o| assert_eq!(o.closed, 1));
+    env.core.close_session(dup);
+    env.wait_until(
+        "first connection disconnects after duplicate closes",
+        || env.server.stats.with(|o| o.closed == 2),
+    );
+}
+
+#[test]
+fn mcp_does_not_borrow_connection_of_another_profile_with_same_target() {
+    let env = Env::new(password_server());
+    env.save_password("pw");
+    let _tab = env.open_profile(env.add_profile(|_| {}));
+    assert_eq!(
+        env.connect(ConnectMode::ReuseOnly).unwrap(),
+        McpConnectOutcome::NotConnected
+    );
 }
 
 #[test]
