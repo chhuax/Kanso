@@ -1080,14 +1080,8 @@ impl RealCore {
                 opened_profile = Some((id, profile.name.clone()));
                 match launch {
                     ProfileLaunch::Local(local) => OpenRequest::Local(local),
-                    ProfileLaunch::Ssh(launch) => {
-                        // 这个 Profile 有 MCP 自建的连接时与它共享，不再新建连接、不再认证
-                        // （spec/mcp.md §2.4）；用户自己已有的标签不触发共享，那是两条独立连接。
-                        match self.find_self_built(id) {
-                            Some(connection) => OpenRequest::SshShared { launch, connection },
-                            None => OpenRequest::Ssh(launch),
-                        }
-                    }
+                    // 手动打开已保存会话始终独立建连，只有复制标签和 MCP 调用才复用连接。
+                    ProfileLaunch::Ssh(launch) => OpenRequest::Ssh(launch),
                 }
             }
             OpenTarget::DefaultLocalShell => OpenRequest::DefaultLocalShell,
@@ -1098,14 +1092,12 @@ impl RealCore {
                 OpenRequest::Duplicate(src)
             }
         };
-        let color_prompt = matches!(
-            &request,
-            OpenRequest::Ssh(_) | OpenRequest::SshShared { .. }
-        ) || if cfg!(windows) {
-            self.setting(crate::POWERSHELL_COLOR_PROMPT).as_deref() != Some("false")
-        } else {
-            self.setting(crate::ZSH_PROMPT_CHIPS).as_deref() != Some("false")
-        };
+        let color_prompt = matches!(&request, OpenRequest::Ssh(_))
+            || if cfg!(windows) {
+                self.setting(crate::POWERSHELL_COLOR_PROMPT).as_deref() != Some("false")
+            } else {
+                self.setting(crate::ZSH_PROMPT_CHIPS).as_deref() != Some("false")
+            };
         let id = self
             .sessions
             .open_with_powershell_prompt(request, size, color_prompt)

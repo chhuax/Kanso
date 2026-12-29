@@ -155,8 +155,7 @@ pub fn apply_update(
 /// 终端变脏的会话集合。
 ///
 /// 核心的唤醒合并约定：终端从干净变脏时只发一次 `TerminalDirty`，UI 拉取帧之后才会再次触发。
-/// 所以这里用集合去重：同一帧内到达多个事件也只取一次；UI 每帧调用 [`take`](Self::take)，
-/// 对返回的每个会话调用一次 `take_frame`。
+/// 因此隐藏标签的脏标记要保留到它重新可见，届时只取一次最新帧。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirtySet {
     sessions: BTreeSet<SessionId>,
@@ -173,9 +172,13 @@ impl DirtySet {
         self.sessions.remove(&session);
     }
 
-    /// 取走全部脏会话（按会话 id 升序），集合清空。
-    pub fn take(&mut self) -> Vec<SessionId> {
-        std::mem::take(&mut self.sessions).into_iter().collect()
+    /// 仅取走可见的脏会话（按会话 id 升序）。
+    pub fn take_visible(&mut self, visible: &BTreeSet<SessionId>) -> Vec<SessionId> {
+        visible
+            .iter()
+            .copied()
+            .filter(|id| self.sessions.remove(id))
+            .collect()
     }
 
     /// 是否有脏会话。
@@ -352,9 +355,10 @@ mod tests {
         d.mark(sid(1));
         d.mark(sid(3));
         d.forget(sid(9));
-        assert_eq!(d.take(), vec![sid(1), sid(3)]);
+        let visible = BTreeSet::from([sid(1), sid(3)]);
+        assert_eq!(d.take_visible(&visible), vec![sid(1), sid(3)]);
         assert!(d.is_empty());
-        assert_eq!(d.take(), vec![]);
+        assert_eq!(d.take_visible(&visible), vec![]);
         d.mark(sid(2));
         d.forget(sid(2));
         assert!(d.is_empty());
