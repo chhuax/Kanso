@@ -145,9 +145,11 @@ pub(super) async fn handle(stream: ipc::Stream, shared: Arc<Shared>) {
     // 客户端仍在 Registry 才登记，所以不会在清理之后留下孤儿条目。
     shared.registry.remove(id);
     let core = shared.core.clone();
-    shared.tabs.release_client(&shared.delegate, id, |tab| {
-        core.mcp_session_status(tab).is_some()
-    });
+    shared
+        .tabs
+        .release_client(&shared.delegate, id, (shared.clock)(), |tab| {
+            core.mcp_session_status(tab).is_some()
+        });
 }
 
 /// 把连接交给 rmcp，直到客户端断开、出错或被取消。

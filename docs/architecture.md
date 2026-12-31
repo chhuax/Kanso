@@ -372,7 +372,7 @@ Kanso App 进程
 3. **执行并等待**：`mcp_terminal_run(session, command, limits)`，复用 Sender 的"登记即将发送 + 等待提示符"能力（`terminal.md` §5.3）。前置条件在 core 内与发送**在同一临界区**检查，不满足返回 `Rejected(TerminalBusy)`，因为只有 core 知道锁定、传输的状态，分开检查会在检查通过后状态又变了。Sender 是否正在发送由 `Core` 层（调度器在那里）判断。
 4. **无界面会话与连接复用**：`mcp_connect(profile, mode)` 返回一个无界面会话，机制同纯 SFTP 会话，不出现在 `sessions()` 里，也不发会话事件；后台执行和 SFTP 都用它的 SessionId，因此现有的 `sftp_*`、传输接口不用另做一套。
    - 内核需要补上按 ProfileId 查找已认证 transport 的能力（现在只能经 `OpenTarget::Duplicate` 复用某个标签的连接）；多条时取最近建立且仍存活的那条。
-   - 复用用户的连接为借用：该连接上最后一个标签关闭时，core 关闭这个无界面会话。自建连接的 5 分钟空闲释放由 `kanso-mcp-server` 计时，到期调用 `close_session`。
+   - 复用用户的连接为借用：该连接上最后一个标签关闭时，core 关闭这个无界面会话。自建连接的空闲释放（时长可设置，默认 30 分钟）由 `kanso-mcp-server` 计时，到期调用 `close_session`。
    - 无界面会话发起的传输照常发传输事件，UI 必须容忍传输事件里出现自己没打开过的 SessionId。
 5. **非交互连接**：`ConnectMode::NonInteractive` 认证走到任何需要发 `CoreEvent::Prompt` 的地方都改为放弃，返回 `NeedsUser(UserNeed)`；`ReuseOnly` 只复用不新建，访问级别为只读的会话用它（`spec/mcp.md` §2.4）。`mcp_open_session` 打开可见标签，规则相同。
 6. **后台执行**：`mcp_exec(session, command, limits)`，在会话所在的连接上开 exec 通道，同一连接最多 4 个并发（`spec/mcp.md` §3.4）。

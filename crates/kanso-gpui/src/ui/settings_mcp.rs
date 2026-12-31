@@ -35,6 +35,19 @@ pub(in crate::ui) fn mcp_access_title(level: McpAccess) -> String {
     })
 }
 
+/// 自建连接保留时长的选项（分钟）。
+const KEEP_ALIVE_MINUTES: [u32; 5] = [5, 15, 30, 60, 120];
+
+fn keep_alive_items() -> Vec<Item> {
+    KEEP_ALIVE_MINUTES
+        .map(|minutes| {
+            Item::option(render_message(&Message::WinMcpKeepAliveMinutes {
+                count: i64::from(minutes),
+            }))
+        })
+        .into()
+}
+
 fn client_items() -> Vec<Item> {
     CLIENTS
         .map(|client| {
@@ -52,6 +65,7 @@ pub(super) struct McpPage {
     client: McpClientKind,
     command: Entity<TextInput>,
     client_picker: Entity<Dropdown>,
+    keep_alive: Entity<Dropdown>,
     service_error: Option<String>,
     granted_summary: Result<usize, String>,
     shown: bool,
@@ -68,6 +82,7 @@ impl McpPage {
     ) -> Self {
         let client_picker =
             cx.new(|cx| Dropdown::new(window, cx).items(client_items()).selected(0));
+        let keep_alive = cx.new(|cx| Dropdown::new(window, cx).items(keep_alive_items()));
         let command = cx.new(|cx| {
             TextInput::new(window, cx)
                 .read_only()
@@ -92,6 +107,19 @@ impl McpPage {
                     this.update_command(cx);
                 }
             }),
+            cx.subscribe(&keep_alive, |this, _, event, cx| {
+                if let DropdownEvent::Change(i) = event {
+                    this.service_error = this
+                        .model
+                        .read(cx)
+                        .core()
+                        .set_mcp_keep_alive_minutes(KEEP_ALIVE_MINUTES[*i])
+                        .map_err(|e| operator_error(e, Message::WinMcpKeepAliveSaveFailed {}))
+                        .err();
+                    this.summary_dirty = true;
+                    cx.notify();
+                }
+            }),
         ];
         Self {
             model,
@@ -99,6 +127,7 @@ impl McpPage {
             client: CLIENTS[0],
             command,
             client_picker,
+            keep_alive,
             service_error: None,
             granted_summary: Ok(0),
             shown: false,
@@ -146,6 +175,12 @@ impl McpPage {
             .mcp_accesses()
             .map(|levels| levels.len())
             .map_err(|error| operator_error(error, Message::WinMcpGrantReadFailed {}));
+        let minutes = self.model.read(cx).core().mcp_keep_alive_minutes();
+        let selected = KEEP_ALIVE_MINUTES.iter().position(|m| *m == minutes);
+        self.keep_alive.update(cx, |picker, cx| {
+            picker.set_items(keep_alive_items(), cx);
+            picker.set_selected(selected, cx);
+        });
         self.summary_dirty = false;
     }
 
@@ -242,6 +277,12 @@ impl Render for McpPage {
             )),
             Err(error) => mcp_rows.push(error_label(&th, error)),
         }
+        mcp_rows.push(row(
+            &th,
+            label(Message::WinMcpKeepAlive {}),
+            boxed(self.keep_alive.clone(), 180.0),
+        ));
+        mcp_rows.push(caption(&th, label(Message::WinMcpKeepAliveHint {})));
         mcp_rows.push(
             div()
                 .flex()

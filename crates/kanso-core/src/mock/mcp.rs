@@ -74,6 +74,16 @@ impl MockCore {
         Ok(())
     }
 
+    pub(crate) fn mcp_keep_alive_minutes(&self) -> u32 {
+        self.lock().mcp_keep_alive_minutes
+    }
+
+    pub(crate) fn set_mcp_keep_alive_minutes(&self, minutes: u32) -> Result<()> {
+        self.lock().mcp_keep_alive_minutes = minutes;
+        self.mcp_policy.bump();
+        Ok(())
+    }
+
     pub(crate) fn mcp_access(&self, profile: ProfileId) -> McpAccess {
         let st = self.lock();
         // 与真实存储一致：配置不存在时一律 Off，不看残留记录。
@@ -173,6 +183,8 @@ impl MockCore {
             activity: Activity::Idle,
             locked: is_closed(s),
             terminal_transfer: terminal_transfer(&st, session),
+            transferring: st.transfers.values().any(|t| t.session == session),
+            user_touched: false,
             // 由 Core 层根据 Sender 状态覆盖。
             sender_active: false,
             run_blocker: None,
@@ -180,6 +192,19 @@ impl MockCore {
             osc133: local,
             local_tty: local.then(|| format!("/dev/ttys{:03}", session.raw() % 1000)),
             shell_pid: local.then(|| 10_000 + u32::try_from(session.raw() % 10_000).unwrap_or(0)),
+        })
+    }
+
+    /// mock 没有连接对象：同一配置的已连接标签视为共用连接。
+    pub(crate) fn mcp_connection_has_tabs(&self, session: SessionId) -> bool {
+        let st = self.lock();
+        let Some(s) = st.sessions.iter().find(|s| s.info.id == session) else {
+            return false;
+        };
+        st.sessions.iter().any(|t| {
+            !t.headless
+                && t.info.profile == s.info.profile
+                && t.info.state == SessionState::Connected
         })
     }
 
