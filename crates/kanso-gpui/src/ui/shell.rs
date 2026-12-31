@@ -55,7 +55,7 @@ use kanso_types::{CoreEvent, PromptId, SessionId};
 
 use super::display;
 use super::launcher::LauncherView;
-use super::mcp::{McpModel, ShowActivity, TabOpened};
+use super::mcp::{McpModel, ShowActivity, TabClosed, TabOpened};
 use super::mcp_activity::{self, McpActivityView};
 use super::session_editor::SessionEditorView;
 use super::settings::{self, SettingsEvent, SettingsModel, SettingsView};
@@ -406,6 +406,13 @@ impl ShellView {
                 cx.notify();
             }
         });
+        let mcp_closed =
+            cx.subscribe_in(&this.mcp, window, |this, _, ev: &TabClosed, window, cx| {
+                // 会话正常关闭时标签已随状态事件移除；早已断开的会话没有事件，在这里移除。
+                if this.ctl.workspace().item(ev.0).is_some() {
+                    this.close_now(&[ev.0], window, cx);
+                }
+            });
         let mcp_activity = cx.subscribe(&this.mcp, |this, _, _: &ShowActivity, cx| {
             this.open_mcp_activity(cx);
         });
@@ -417,6 +424,7 @@ impl ShellView {
             sender_sub,
             mcp_sub,
             mcp_tabs,
+            mcp_closed,
             mcp_activity,
         ];
         {

@@ -72,6 +72,25 @@ fn plain_shell_command_is_tracked_by_prompt_inference() {
     assert_eq!(*fx.rec.finished.lock().unwrap(), vec![(id, None)]);
 }
 
+/// 会话结束会重置命令跟踪，但"用户操作过"要保留：自动清理标签据此判断。
+#[test]
+fn user_touched_survives_the_end_of_the_session() {
+    let fx = sh_fixture();
+    let (_, s) = fx.open();
+    let mut screen = Screen::new(&s);
+    assert!(screen.wait_contains("$"), "{}", screen.text);
+    assert!(!s.mcp_track_state().user_touched);
+    s.text_input("exit\r");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !s.is_locked() {
+        assert!(std::time::Instant::now() < deadline, "shell 没有退出");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // 重置发生在置位"已结束"之后，稍等它完成再读。
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(s.mcp_track_state().user_touched);
+}
+
 #[test]
 fn agent_turns_follow_user_keys_and_ignore_terminal_replies() {
     let fx = sh_fixture();

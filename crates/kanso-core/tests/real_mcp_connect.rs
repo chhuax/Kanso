@@ -712,6 +712,10 @@ fn opening_profile_keeps_user_tab_independent_of_mcp_connection() {
     let tab = env.open_tab();
     assert_eq!(env.server_accepted(), 2);
     assert_eq!(env.password_auths(), 2);
+    assert!(
+        !env.core.mcp_connection_has_tabs(h),
+        "手动新增的标签不占用 MCP 保留连接"
+    );
 
     // 用户标签关闭后，原来的 MCP 连接仍可执行命令。
     env.core.close_session(tab);
@@ -847,6 +851,39 @@ fn open_session_reuses_connection_and_appears_in_sessions() {
     assert_eq!(listed, vec![tab, session]);
     assert!(!env.core.mcp_session_status(session).unwrap().headless);
     env.server.stats.with(|o| assert_eq!(o.shells, 2));
+}
+
+/// `kanso_open_tab` 的流程：先建无界面会话，标签共享它的连接。标签关闭后再开，仍只认证一次。
+#[test]
+fn reopening_an_mcp_tab_on_a_kept_connection_authenticates_once() {
+    let env = Env::new(password_server());
+    env.save_password("pw");
+    env.trust_server();
+    let (h, _) = env.connected(ConnectMode::NonInteractive);
+    assert!(!env.core.mcp_connection_has_tabs(h));
+    for _ in 0..2 {
+        let r = env.rt.block_on(env.core.mcp_open_session(
+            env.profile.id,
+            ConnectMode::NonInteractive,
+            GRID,
+            "test",
+        ));
+        let Ok(McpConnectOutcome::Connected { session, borrowed }) = r else {
+            panic!("{r:?}")
+        };
+        assert!(!borrowed);
+        // 返回时 shell 已经开好，可以立即输入。
+        assert_eq!(
+            env.core.session_info(session).map(|i| i.state),
+            Some(SessionState::Connected)
+        );
+        assert!(env.core.mcp_connection_has_tabs(h));
+        env.core.close_session(session);
+        assert!(!env.core.mcp_connection_has_tabs(h));
+    }
+    assert_eq!(env.server_accepted(), 1);
+    assert_eq!(env.password_auths(), 1);
+    env.server.stats.with(|o| assert_eq!(o.closed, 0));
 }
 
 #[test]

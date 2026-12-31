@@ -1587,6 +1587,14 @@ messages! {
     WinMcpGrantedNone = "win-mcp-granted-none" {},
     /// 设置页已授权会话数的只读说明。
     WinMcpGrantedCount = "win-mcp-granted-count" { count: i64 },
+    /// MCP 自建连接保留时长的下拉框标题。
+    WinMcpKeepAlive = "win-mcp-keep-alive" {},
+    /// 保留时长选项。
+    WinMcpKeepAliveMinutes = "win-mcp-keep-alive-minutes" { count: i64 },
+    /// 保留时长的说明。
+    WinMcpKeepAliveHint = "win-mcp-keep-alive-hint" {},
+    /// 保留时长保存失败。
+    WinMcpKeepAliveSaveFailed = "win-mcp-keep-alive-save-failed" {},
     /// 从菜单开启会话 MCP 访问前的确认标题。
     WinMcpGrantConfirmTitle = "win-mcp-grant-confirm-title" {},
     /// 从菜单开启会话 MCP 访问前的确认说明。

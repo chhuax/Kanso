@@ -113,6 +113,12 @@ pub trait McpServerDelegate: Send + Sync {
     /// 客户端断开后，它打开的标签变成普通标签：宿主去掉"由 MCP 打开"标记（spec/mcp.md §3.3）。
     fn on_session_released(&self, session: SessionId);
 
+    /// MCP 关闭了一个标签（`kanso_close_tab`，或客户端断开后的自动清理），core 里的会话已经移除。
+    /// 宿主据此移除界面上的标签：会话早已断开时，关闭它不会再产生会话状态事件。
+    fn on_session_closed(&self, session: SessionId) {
+        let _ = session;
+    }
+
     /// 一批审计记录已**成功写入数据库**（包括令牌错误被拒的连接产生的记录）。宿主据此刷新审计摘要，
     /// 不必轮询数据库。
     ///

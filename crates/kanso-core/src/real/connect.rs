@@ -7,7 +7,7 @@
 //! - **借用**（`true`）：无界面会话共享的是用户建立的连接。用户关闭该连接上最后一个**可见**会话时，
 //!   core 立即关闭这些借用会话，连接随之断开。
 //! - **自建**（`false`）：MCP 自己新建的连接（或共享自建连接的会话）。不受上面的释放影响，
-//!   由 `kanso-mcp-server` 按 5 分钟空闲关闭。
+//!   由 `kanso-mcp-server` 按设置的时长空闲关闭。
 //! - **可复用连接**：按 Profile 找，取 `Connection::id` 最大（最近建立）且仍存活的那条。
 
 use std::collections::HashMap;
@@ -175,6 +175,22 @@ impl RealCore {
         Some((conn.clone(), borrowed))
     }
 
+    /// 无界面会话所在的连接上是否还有可见会话。
+    pub(crate) fn mcp_connection_has_tabs(&self, session: SessionId) -> bool {
+        let Some(id) = self
+            .sessions
+            .session(session)
+            .and_then(|s| s.connection())
+            .map(|c| c.id())
+        else {
+            return false;
+        };
+        self.sessions
+            .all_sessions()
+            .into_iter()
+            .any(|s| !s.is_headless() && s.connection().is_some_and(|c| c.id() == id))
+    }
+
     /// 开一个无界面会话并登记 Profile 与借用标记。
     fn open_headless(
         &self,
@@ -313,7 +329,20 @@ impl RealCore {
                 .open(OpenRequest::SshShared { launch, connection }, size)
                 .map_err(open_error)?;
             register(session);
-            return Ok(McpConnectOutcome::Connected { session, borrowed });
+            // 等 shell 通道开好再返回，与新建连接时一致：否则调用方拿到标签后立即输入会被当作未连接拒绝。
+            let guard = OpenGuard {
+                core: self,
+                id: session,
+                armed: true,
+            };
+            return match self.await_connected(session, &slot).await {
+                Ok(()) => {
+                    guard.disarm();
+                    Ok(McpConnectOutcome::Connected { session, borrowed })
+                }
+                Err(Failure::Need(need)) => Ok(McpConnectOutcome::NeedsUser(need)),
+                Err(Failure::Error(e)) => Err(e),
+            };
         }
         if mode == ConnectMode::ReuseOnly {
             return Ok(McpConnectOutcome::NotConnected);

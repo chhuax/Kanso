@@ -12,7 +12,9 @@ use std::time::Duration;
 use kanso_session::{McpBusy, McpOutput, McpRun, McpScreen, McpSend, McpWrite, ReadScope};
 use kanso_ssh::sftp::{OverwriteError, WriteFailure};
 use kanso_types::event::Activity;
-use kanso_types::mcp::{McpAccess, McpAuditEntry, McpAuditFilter, McpAuditRecord};
+use kanso_types::mcp::{
+    MCP_KEEP_ALIVE_DEFAULT_MINUTES, McpAccess, McpAuditEntry, McpAuditFilter, McpAuditRecord,
+};
 use kanso_types::message::{Message, Reason, SftpOp};
 use kanso_types::profile::SessionKind;
 use kanso_types::{DirEntry, GridSize, ProfileId, SessionId};
@@ -67,6 +69,21 @@ impl RealCore {
         Ok(())
     }
 
+    pub(crate) fn mcp_keep_alive_minutes(&self) -> u32 {
+        self.db().mcp_keep_alive_minutes().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to read mcp keep alive");
+            MCP_KEEP_ALIVE_DEFAULT_MINUTES
+        })
+    }
+
+    pub(crate) fn set_mcp_keep_alive_minutes(&self, minutes: u32) -> Result<()> {
+        self.db()
+            .set_mcp_keep_alive_minutes(minutes)
+            .map_err(store_err)?;
+        self.mcp_policy.bump();
+        Ok(())
+    }
+
     pub(crate) fn mcp_access(&self, profile: ProfileId) -> McpAccess {
         self.db().mcp_access(profile).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "failed to read mcp access");
@@ -117,17 +134,27 @@ impl RealCore {
         let s = self.sessions.session(session)?;
         let info = self.session_info(session)?;
         // 纯 SFTP 会话没有终端，也就没有命令跟踪与终端传输。
-        let (activity, osc133, terminal_transfer, run_blocker) = if s.kind() == SessionKind::Sftp {
-            (Activity::Idle, false, false, None)
-        } else {
-            let t = s.mcp_track_state();
-            (t.activity, t.osc133, t.transfer, t.run_blocker.map(busy))
-        };
+        let (activity, osc133, terminal_transfer, run_blocker, user_touched) =
+            if s.kind() == SessionKind::Sftp {
+                (Activity::Idle, false, false, None, false)
+            } else {
+                let t = s.mcp_track_state();
+                (
+                    t.activity,
+                    t.osc133,
+                    t.transfer,
+                    t.run_blocker.map(busy),
+                    t.user_touched,
+                )
+            };
         Some(McpSessionStatus {
             info,
             activity,
             locked: s.is_locked(),
             terminal_transfer,
+            transferring: terminal_transfer
+                || self.transfers_lock().values().any(|t| t.session == session),
+            user_touched,
             run_blocker,
             // 由 Core 层根据 Sender 状态覆盖。
             sender_active: false,

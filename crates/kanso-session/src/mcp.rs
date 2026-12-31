@@ -171,6 +171,8 @@ pub struct McpTrackState {
     pub transfer: bool,
     /// 当前命令跟踪器拒绝执行命令的原因。
     pub run_blocker: Option<McpBusy>,
+    /// 用户是否输入过；会话结束后仍保留。
+    pub user_touched: bool,
 }
 
 /// 读取屏幕文本；持终端锁的时间与范围成正比。
@@ -202,6 +204,7 @@ pub(crate) fn track_state<H: McpHost>(host: &H) -> McpTrackState {
         osc133: p.osc133,
         transfer: host.transfer().active(),
         run_blocker: host.hub().run_blocker(host).map(McpBusy::from),
+        user_touched: host.hub().user_touched(),
     }
 }
 

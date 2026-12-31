@@ -154,6 +154,9 @@ impl McpAuditFilter {
     }
 }
 
+/// MCP 自建连接空闲多久后断开的默认分钟数（spec/mcp.md §2.4）。
+pub const MCP_KEEP_ALIVE_DEFAULT_MINUTES: u32 = 30;
+
 /// 审计查询 `limit` 为 0 时的默认条数。
 pub const MCP_AUDIT_DEFAULT_LIMIT: u32 = 100;
 /// 审计查询单次最多返回条数，防止设置页一次读出整张表。

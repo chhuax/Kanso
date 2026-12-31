@@ -14,7 +14,8 @@
 //!
 //! # 释放
 //!
-//! 自建连接（`borrowed == false`）在没有进行中调用、且距最后一次使用满 [`IDLE_RELEASE`] 时由 reaper 关闭。
+//! 自建连接（`borrowed == false`）在没有进行中调用、且距最后一次使用满保留时长
+//! （`Core::mcp_keep_alive_minutes`）时由 reaper 关闭；连接上还有打开的标签时顺延，标签关闭后仍保留一段时间。
 //! 借用的连接不计时：用户关掉该连接上最后一个标签时，由 core 关闭这个无界面会话，下次 `acquire` 发现条目失效。
 
 use std::collections::HashMap;
@@ -30,8 +31,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::gate::ClockFn;
 
-/// 自建连接最后一次使用后保留多久（spec/mcp.md §2.4）。
-pub(super) const IDLE_RELEASE: Duration = Duration::from_secs(5 * 60);
+/// 设置里的保留时长（spec/mcp.md §2.4）。同步读库。
+pub(super) fn keep_alive(core: &Core) -> Duration {
+    Duration::from_secs(u64::from(core.mcp_keep_alive_minutes()) * 60)
+}
 
 /// 锁住的内容是最近一次“需要用户”的结束时刻与原因。
 type Gate = Arc<tokio::sync::Mutex<Option<(Instant, UserNeed)>>>;
@@ -57,8 +60,8 @@ pub(super) enum Acquired {
 pub(super) struct HeadlessManager {
     core: Arc<Core>,
     clock: ClockFn,
-    /// 自建连接的空闲时限；生产用 [`IDLE_RELEASE`]，测试可以缩短。
-    idle: Duration,
+    /// 自建连接的空闲时限，用户改设置后由 [`run_reaper`](Self::run_reaper) 更新。
+    idle: Mutex<Duration>,
     entries: Mutex<HashMap<ProfileId, Entry>>,
     /// 每个 profile 一把互斥，见模块文档。表只增不减：profile 数量有限，条目很小。
     profile_locks: Mutex<HashMap<ProfileId, Gate>>,
@@ -91,11 +94,15 @@ impl HeadlessManager {
         Arc::new(HeadlessManager {
             core,
             clock,
-            idle,
+            idle: Mutex::new(idle),
             entries: Mutex::new(HashMap::new()),
             profile_locks: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         })
+    }
+
+    fn idle(&self) -> Duration {
+        *self.idle.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<ProfileId, Entry>> {
@@ -211,12 +218,42 @@ impl HeadlessManager {
         self.wake.notify_one();
     }
 
+    /// 从现在起重新计时。MCP 关闭标签前调用，让连接在标签关闭后再保留完整的时长。
+    pub(super) fn touch(&self, profile: ProfileId) {
+        if let Some(entry) = self.entries().get_mut(&profile) {
+            entry.last_used = (self.clock)();
+        }
+        self.wake.notify_one();
+    }
+
+    /// 连接上还有打开的标签的到期条目重新计时：标签还在用这条连接，不算空闲。
+    /// 查询进入 core，所以在 `entries` 锁外做，之后按会话 id 核对。
+    fn postpone_shared(&self, now: Instant) {
+        let idle = self.idle();
+        let due: Vec<(ProfileId, SessionId)> = self
+            .entries()
+            .iter()
+            .filter(|(_, e)| !e.borrowed && e.in_flight == 0 && e.last_used + idle <= now)
+            .map(|(profile, e)| (*profile, e.session))
+            .collect();
+        for (profile, session) in due {
+            if self.core.mcp_connection_has_tabs(session)
+                && let Some(entry) = self.entries().get_mut(&profile)
+                && entry.session == session
+            {
+                entry.last_used = now;
+            }
+        }
+    }
+
     /// 关闭已到期的自建连接，返回下一个到期时刻（没有需要计时的条目为 `None`）。
     ///
     /// 到期 = 非借用、没有进行中调用、距 `last_used` 满 `idle`。判断与移除在同一把锁内完成，
     /// 与 [`reuse`](Self::reuse) 的"加计数"互斥。`close_session` 放到锁外：它进入 core。
     pub(super) fn reap_expired(&self) -> Option<Instant> {
         let now = (self.clock)();
+        self.postpone_shared(now);
+        let idle = self.idle();
         let mut next: Option<Instant> = None;
         let mut expired = Vec::new();
         {
@@ -225,7 +262,7 @@ impl HeadlessManager {
                 if entry.borrowed || entry.in_flight > 0 {
                     return true;
                 }
-                let due = entry.last_used + self.idle;
+                let due = entry.last_used + idle;
                 if due <= now {
                     expired.push(entry.session);
                     false
@@ -244,6 +281,7 @@ impl HeadlessManager {
     /// 后台任务：按最早到期时刻睡眠，条目变化时被唤醒重算，不做固定频率的空转。
     /// `stop` 触发后退出；退出前不关连接，那是 [`close_all`](Self::close_all) 的事。
     pub(super) async fn run_reaper(self: Arc<Self>, stop: CancellationToken) {
+        let mut policy = self.core.mcp_policy_watch();
         loop {
             let next = self.reap_expired();
             let sleep = async {
@@ -258,6 +296,12 @@ impl HeadlessManager {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = self.wake.notified() => {}
+                Ok(()) = policy.changed() => {
+                    let core = self.core.clone();
+                    if let Ok(idle) = tokio::task::spawn_blocking(move || keep_alive(&core)).await {
+                        *self.idle.lock().unwrap_or_else(|e| e.into_inner()) = idle;
+                    }
+                }
                 () = sleep => {}
             }
         }
@@ -284,6 +328,8 @@ mod tests {
     use kanso_types::GridSize;
 
     use super::*;
+
+    const IDLE_RELEASE: Duration = Duration::from_secs(30 * 60);
 
     struct Env {
         core: Arc<Core>,
@@ -457,7 +503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn self_built_session_is_closed_after_five_idle_minutes() {
+    async fn self_built_session_is_closed_after_the_idle_period() {
         let e = env();
         let session = e.lease(ConnectMode::NonInteractive).await.session();
         e.advance(IDLE_RELEASE - Duration::from_secs(1));
@@ -467,6 +513,26 @@ mod tests {
         assert_eq!(e.manager.reap_expired(), None);
         assert!(!e.alive(session));
         assert_eq!(e.manager.len(), 0);
+    }
+
+    /// 标签开得再久，连接也不算空闲；标签关闭后再保留完整的时长。
+    #[tokio::test]
+    async fn open_tab_postpones_release_and_closing_it_restarts_the_clock() {
+        let e = env();
+        let session = e.lease(ConnectMode::NonInteractive).await.session();
+        let tab = e.open_user_tab();
+        e.advance(IDLE_RELEASE * 3);
+        assert!(e.manager.reap_expired().is_some());
+        assert!(e.alive(session));
+        e.advance(IDLE_RELEASE - Duration::from_secs(1));
+        e.manager.touch(e.web);
+        e.core.close_session(tab);
+        e.advance(IDLE_RELEASE - Duration::from_secs(1));
+        e.manager.reap_expired();
+        assert!(e.alive(session));
+        e.advance(Duration::from_secs(1));
+        e.manager.reap_expired();
+        assert!(!e.alive(session));
     }
 
     #[tokio::test]

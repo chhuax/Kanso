@@ -27,6 +27,7 @@ enum Event {
     Opened(SessionId, McpClientInfo),
     Activity(SessionId, Option<McpActivity>),
     Released(SessionId),
+    Closed(SessionId),
     AuditChanged,
 }
 
@@ -53,12 +54,17 @@ impl McpServerDelegate for Delegate {
         let _ = self.0.unbounded_send(Event::Released(session));
     }
 
+    fn on_session_closed(&self, session: SessionId) {
+        let _ = self.0.unbounded_send(Event::Closed(session));
+    }
+
     fn on_audit_changed(&self) {
         let _ = self.0.unbounded_send(Event::AuditChanged);
     }
 }
 
 pub(super) struct TabOpened(pub(super) SessionId);
+pub(super) struct TabClosed(pub(super) SessionId);
 pub(super) struct AuditChanged;
 pub(super) struct ShowActivity;
 
@@ -84,6 +90,7 @@ pub(super) struct McpModel {
 }
 
 impl EventEmitter<TabOpened> for McpModel {}
+impl EventEmitter<TabClosed> for McpModel {}
 impl EventEmitter<AuditChanged> for McpModel {}
 
 impl McpModel {
@@ -377,6 +384,7 @@ impl McpModel {
                     }
                 }
             }
+            Event::Closed(session) => cx.emit(TabClosed(session)),
             Event::Opened(..) | Event::Activity(..) => {}
         }
     }

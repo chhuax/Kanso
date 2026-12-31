@@ -236,6 +236,10 @@ pub struct McpSessionStatus {
     pub locked: bool,
     /// 是否在进行 ZMODEM / XMODEM 传输。
     pub terminal_transfer: bool,
+    /// 是否有任何进行中的传输（含文件面板发起的）。关闭标签会取消它们。
+    pub transferring: bool,
+    /// 用户是否在这个标签里输入过；会话结束后仍保留。
+    pub user_touched: bool,
     /// Sender 是否正在向它发送。
     pub sender_active: bool,
     /// 当前命令跟踪器拒绝执行命令的原因。
