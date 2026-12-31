@@ -36,7 +36,7 @@ const MAX_PENDING_NOTICES: usize = 64;
 /// 处理一个事件后，视图需要刷新的部分。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Effects {
-    /// 有会话终端变脏：本帧调用 [`AppController::take_dirty`]。
+    /// 有可见终端变脏：本帧调用 [`AppController::take_dirty`]。
     pub terminal: bool,
     /// 标签栏 / 状态栏 / 窗口标题等外框变化。
     pub chrome: bool,
@@ -160,7 +160,7 @@ impl<B: AppBackend + Clone> AppController<B> {
                 // 已关闭会话的迟到事件不记录：对不存在的会话取帧没有意义。
                 if self.workspace.item(*session).is_some() {
                     self.dirty.mark(*session);
-                    fx.terminal = true;
+                    fx.terminal = self.visible.contains(session);
                 }
                 return fx;
             }
@@ -230,9 +230,9 @@ impl<B: AppBackend + Clone> AppController<B> {
         std::mem::take(&mut self.auto_close)
     }
 
-    /// 每帧取一次：自上次以来变脏的会话（升序、去重）。
+    /// 取走当前可见的脏会话，切换标签时也要调用，避免漏掉后台输出。
     pub fn take_dirty(&mut self) -> Vec<SessionId> {
-        self.dirty.take()
+        self.dirty.take_visible(&self.visible)
     }
 
     /// 取走待显示的通知。
@@ -400,7 +400,7 @@ impl<B: AppBackend + Clone> AppController<B> {
     /// 接管 MCP 已打开的标签，保持前台会话与输入焦点。
     ///
     /// 接管之前的 `TerminalDirty` 因为没有标签而被丢弃，核心在取帧之前又不会再发，
-    /// 所以这里记为变脏，由视图挂上终端后补取一次。
+    /// 所以这里记为变脏，由视图在标签首次可见时补取一次。
     pub fn adopt_mcp_session(&mut self, id: SessionId) -> bool {
         let adopted = self.adopt(id, None, None, false);
         if adopted {
@@ -711,6 +711,26 @@ mod tests {
     }
 
     #[test]
+    fn opening_ssh_again_uses_profile_but_duplicate_uses_selected_tab() {
+        let (mut c, fake) = controller();
+        let profile = crate::app::testutil::ssh_profile("prod", "example.com", "root");
+        let pid = profile.id;
+        fake.0.borrow_mut().profiles.push(profile);
+        let first = c.open_profile(pid, None, GRID).unwrap();
+        c.open_profile(pid, None, GRID).unwrap();
+        c.edit(|w| w.activate(first));
+        c.duplicate_active_tab(GRID).unwrap();
+        assert_eq!(
+            fake.0.borrow().opened,
+            [
+                OpenTarget::Profile(pid),
+                OpenTarget::Profile(pid),
+                OpenTarget::Duplicate(first),
+            ]
+        );
+    }
+
+    #[test]
     fn reconnect_uses_profile_replaces_old_tab_and_keeps_position() {
         let (mut c, fake) = controller();
         let p = crate::app::testutil::ssh_profile("prod", "10.0.0.1", "root");
@@ -851,6 +871,9 @@ mod tests {
         assert_eq!(c.workspace().active_session(), Some(current));
         assert!(c.workspace().item(opened).is_some());
         assert!(!c.adopt_mcp_session(opened));
+        assert!(c.take_dirty().is_empty());
+        c.edit(|w| w.activate(opened));
+        assert_eq!(c.take_dirty(), vec![opened]);
     }
 
     /// 标签挂上界面之前的画面通知会被丢弃，而核心在取帧之前不会再发：接管时必须补取一次，
@@ -868,10 +891,29 @@ mod tests {
     }
 
     #[test]
-    fn dirty_events_coalesce_and_are_taken_once_per_frame() {
+    fn hidden_output_waits_for_activation_without_refreshing_the_foreground() {
         let (mut c, _) = controller();
         let a = c.open_local_shell(None, GRID).unwrap();
         let b = c.open_local_shell(None, GRID).unwrap();
+        assert!(
+            c.handle_event(CoreEvent::TerminalDirty { session: a })
+                .is_none()
+        );
+        assert!(
+            c.handle_event(CoreEvent::TerminalDirty { session: b })
+                .terminal
+        );
+        assert_eq!(c.take_dirty(), vec![b]);
+        c.edit(|w| w.activate(a));
+        assert_eq!(c.take_dirty(), vec![a]);
+        assert!(c.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn dirty_events_coalesce_across_visible_panes() {
+        let (mut c, _) = controller();
+        let a = c.open_local_shell(None, GRID).unwrap();
+        let b = c.split(SplitAxis::Horizontal, GRID).unwrap();
         let mut fx = Effects::default();
         for s in [b, a, b, a] {
             fx.merge(c.handle_event(CoreEvent::TerminalDirty { session: s }));
@@ -959,7 +1001,10 @@ mod tests {
         let a = c.open_local_shell(None, GRID).unwrap();
         let b = c.open_local_shell(None, GRID).unwrap();
         fake.0.borrow_mut().visible_calls.clear();
+        c.handle_event(CoreEvent::TerminalDirty { session: a });
+        assert!(c.take_dirty().is_empty());
         c.close_sessions(&[b]);
+        assert_eq!(c.take_dirty(), vec![a]);
         assert_eq!(
             fake.0.borrow().visible_calls,
             vec![(a, true)],

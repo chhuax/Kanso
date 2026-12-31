@@ -697,7 +697,7 @@ fn non_interactive_open_session_needs_user_and_closes_the_tab() {
 }
 
 #[test]
-fn self_built_connection_is_shared_with_user_tab_and_outlives_it() {
+fn opening_profile_keeps_user_tab_independent_of_mcp_connection() {
     let env = Env::new(password_server());
     env.save_password("pw");
     env.trust_server();
@@ -708,21 +708,27 @@ fn self_built_connection_is_shared_with_user_tab_and_outlives_it() {
     assert!(env.core.sessions().is_empty(), "无界面会话不出现在列表里");
     assert!(env.core.mcp_session_status(h).unwrap().headless);
 
-    // 用户打开同一 Profile：共享自建连接，不新建连接、不再认证。
+    // 即使 MCP 已为同一配置建连，手动新增也要单独握手、认证。
     let tab = env.open_tab();
-    assert_eq!(env.server_accepted(), 1);
-    assert_eq!(env.password_auths(), 1);
+    assert_eq!(env.server_accepted(), 2);
+    assert_eq!(env.password_auths(), 2);
+    assert!(
+        !env.core.mcp_connection_has_tabs(h),
+        "手动新增的标签不占用 MCP 保留连接"
+    );
 
-    // 关闭标签：自建连接不受借用释放影响。
+    // 用户标签关闭后，原来的 MCP 连接仍可执行命令。
     env.core.close_session(tab);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(env.core.mcp_session_status(h).is_some());
-    env.server.stats.with(|o| assert_eq!(o.closed, 0));
+    env.wait_until("user connection closed", || {
+        env.server.stats.with(|o| o.closed == 1)
+    });
+    let out = env.exec(h, "echo ok", Duration::from_secs(10));
+    assert_eq!(out.stdout.text, "ok\n");
 
     // 自建会话由调用方（kanso-mcp-server）关闭，之后连接断开。
     env.core.close_session(h);
     env.wait_until("server sees disconnect", || {
-        env.server.stats.with(|o| o.closed == 1)
+        env.server.stats.with(|o| o.closed == 2)
     });
 }
 

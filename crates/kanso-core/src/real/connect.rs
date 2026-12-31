@@ -152,10 +152,11 @@ impl RealCore {
         );
     }
 
-    /// 某 Profile 下仍存活的 SSH / 纯 SFTP 会话（含无界面）及其连接，附带是否无界面与是否自建。
-    fn live_connections(&self, profile: ProfileId) -> Vec<(kanso_ssh::Connection, bool, bool)> {
+    /// MCP 取最近建立且存活的连接。没有自建无界面会话的连接属于用户，按借用处理。
+    fn find_reusable(&self, profile: ProfileId) -> Option<(kanso_ssh::Connection, bool)> {
         let table = lock(&self.headless).clone();
-        self.sessions
+        let live: Vec<_> = self
+            .sessions
             .all_sessions()
             .into_iter()
             .filter(|s| matches!(s, Session::Ssh(_)))
@@ -163,32 +164,15 @@ impl RealCore {
             .filter_map(|s| {
                 // 连接引用只在这里短暂克隆，用完即放。
                 let conn = s.connection().filter(|c| !c.is_closed())?;
-                let headless = s.is_headless();
-                let self_built = headless && table.get(&s.id()) == Some(&false);
-                Some((conn, headless, self_built))
+                let self_built = s.is_headless() && table.get(&s.id()) == Some(&false);
+                Some((conn, self_built))
             })
-            .collect()
-    }
-
-    /// 可复用的连接：取最近建立（`Connection::id` 最大）且存活的那条。
-    /// 返回值的 `bool` 为 `borrowed`：这条连接上没有自建的无界面会话，即它是用户建立的。
-    fn find_reusable(&self, profile: ProfileId) -> Option<(kanso_ssh::Connection, bool)> {
-        let live = self.live_connections(profile);
-        let (conn, _, _) = live.iter().max_by_key(|(c, _, _)| c.id())?;
-        let conn = conn.clone();
+            .collect();
+        let (conn, _) = live.iter().max_by_key(|(c, _)| c.id())?;
         let borrowed = !live
             .iter()
-            .any(|(c, _, self_built)| *self_built && c.id() == conn.id());
-        Some((conn, borrowed))
-    }
-
-    /// 这个 Profile 上 MCP 自建且存活的连接（最近建立的那条）。用户打开会话时用它做共享。
-    pub(crate) fn find_self_built(&self, profile: ProfileId) -> Option<kanso_ssh::Connection> {
-        self.live_connections(profile)
-            .into_iter()
-            .filter(|(_, _, self_built)| *self_built)
-            .map(|(c, _, _)| c)
-            .max_by_key(kanso_ssh::Connection::id)
+            .any(|(c, self_built)| *self_built && c.id() == conn.id());
+        Some((conn.clone(), borrowed))
     }
 
     /// 无界面会话所在的连接上是否还有可见会话。

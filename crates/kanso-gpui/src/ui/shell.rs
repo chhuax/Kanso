@@ -1479,6 +1479,8 @@ impl ShellView {
 
     /// 键盘焦点与核心的“有焦点”状态都跟随活动会话。
     pub(super) fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 切换标签或关闭前台标签后，补取新可见终端在后台积累的最新帧。
+        self.pull_dirty_frames(cx);
         self.sync_filer_session(window, cx);
         self.sync_git(cx);
         // 纯 SFTP 标签：键盘焦点交给它的双栏面板。
