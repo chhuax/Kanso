@@ -439,7 +439,11 @@ pub(super) struct OpenTabParams {
     #[schemars(description = "Session id, as returned by kanso_list_sessions.")]
     session: String,
     #[schemars(
-        description = "Custom title for the newly opened tab. Leave it out unless the user asked for a specific title: by default the tab shows the session name the user chose and recognizes."
+        description = "What this tab is for, in a few words and in the user's language, for example \"check order service logs\". Always pass it: the tab is titled \"<your client name> · <purpose>\" so the user can tell tabs apart."
+    )]
+    purpose: Option<String>,
+    #[schemars(
+        description = "Exact tab title, replacing the one built from purpose. Only pass it when the user asked for a specific title."
     )]
     title: Option<String>,
 }
@@ -557,6 +561,42 @@ struct RemoteCall {
     /// 会话编码（纯 SFTP 会话没有编码设置，按 UTF-8）。
     encoding: TextEncoding,
     policy: watch::Receiver<u64>,
+}
+
+/// `kanso_open_tab` 的标签标题：用户指定的原样使用，否则为"客户端 · 用途"，没有用途时用会话名代替。
+fn tab_title(client: &str, session: &str, params: &OpenTabParams) -> String {
+    let given = |s: &Option<String>| {
+        // 标题只有一行：换行等空白折叠成空格。
+        let s = s.as_deref()?.split_whitespace().collect::<Vec<_>>();
+        (!s.is_empty()).then(|| s.join(" "))
+    };
+    if let Some(title) = given(&params.title) {
+        return title;
+    }
+    let purpose = given(&params.purpose).unwrap_or_else(|| session.to_owned());
+    let client = client_label(client);
+    if client.is_empty() {
+        purpose
+    } else {
+        format!("{client} · {purpose}")
+    }
+}
+
+/// 客户端自报的名称转成便于阅读的形式：`codex-mcp-client` → `Codex`，`claude-code` → `Claude Code`。
+fn client_label(name: &str) -> String {
+    let name = name.trim();
+    let name = name.strip_suffix("-client").unwrap_or(name);
+    let name = name.strip_suffix("-mcp").unwrap_or(name);
+    name.split(['-', '_', ' '])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 一个连接对应的 MCP 处理器。
@@ -708,6 +748,7 @@ impl KansoHandler {
         target: &Arc<Target>,
     ) -> Result<Resolved, ToolError> {
         target.set_session(session);
+        self.shared.tabs.touch(session, (self.shared.clock)());
         let core = self.shared.core.clone();
         let identity = self.identity.clone();
         let t = target.clone();
@@ -805,12 +846,15 @@ impl KansoHandler {
 
     /// 登记刚打开的标签并告知宿主。客户端已在此刻断开（`register` 返回 `false`）时关掉这个标签：
     /// 宿主从未收到 `on_session_opened`，没有摆放过它，留下来就是界面上看不见、却一直占着连接的孤儿标签。
-    fn register_opened_tab(&self, session: SessionId) -> Result<Value, ToolError> {
+    fn register_opened_tab(&self, session: SessionId, title: String) -> Result<Value, ToolError> {
         let shared = &self.shared;
-        if !shared
-            .tabs
-            .register(&shared.registry, &shared.delegate, session, self.client_id)
-        {
+        if !shared.tabs.register(
+            &shared.registry,
+            &shared.delegate,
+            session,
+            self.client_id,
+            Some(title),
+        ) {
             shared.core.close_session(session);
             return Err(ToolError::new(
                 "INTERRUPTED",
@@ -1056,12 +1100,13 @@ impl KansoHandler {
         name = "kanso_list_sessions",
         description = "List the saved sessions Kanso lets AI tools see (access level is not Off), \
             with their open tabs. Each session has id, name, kind (local/ssh/sftp), host, port, user, \
-            group and access (read-only/full). Each tab has id, title, state, opened_by_mcp and \
+            group and access (read-only/full). Each tab has id, title, state, opened_by_mcp, opened_by_you and \
             is_client_tab (plus activity, locked, terminal_transfer, sender_active and osc133 \
             when known). \
             terminal_run_blocker and terminal_send_blocker give the current reason each tool is blocked, or null. \
             is_client_tab marks the tab your own client runs in: terminal writes to it are \
-            refused (TAB_SELF), reads are allowed. opened_by_mcp is true for tabs opened by a connected client with kanso_open_tab.",
+            refused (TAB_SELF), reads are allowed. opened_by_mcp is true for tabs opened by a connected client with kanso_open_tab; \
+            opened_by_you is true for the ones you opened: reuse those before opening another.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1083,6 +1128,7 @@ impl KansoHandler {
         let core = self.shared.core.clone();
         let identity = self.identity.clone();
         let shared = self.shared.clone();
+        let client_id = self.client_id;
         self.invoke("kanso_list_sessions", None, args, |_target| async move {
             // 同 `invoke`：整个枚举都是同步读库，放进阻塞线程池，避免占住只有 2 个线程的运行时。
             tokio::task::spawn_blocking(move || {
@@ -1090,7 +1136,14 @@ impl KansoHandler {
                 shared
                     .tabs
                     .prune(|tab| core.mcp_session_status(tab).is_some());
-                list_sessions(&core, &params, &identity, &shared.tabs, &shared.gate)
+                list_sessions(
+                    &core,
+                    &params,
+                    &identity,
+                    &shared.tabs,
+                    client_id,
+                    &shared.gate,
+                )
             })
             .await
             .map_err(|e| {
@@ -1344,16 +1397,20 @@ impl KansoHandler {
     #[tool(
         name = "kanso_open_tab",
         description = "Open a new terminal tab for a saved session and return its tab id once \
-            the connection is up (or failed). Use it for work that needs an interactive \
+            the connection is up (or failed). First check kanso_list_sessions: if you already have \
+            a connected tab for this session (opened_by_you) that is not busy, use it instead of \
+            opening another. Never take over tabs of the user or of other clients unless the user \
+            asks. Use it for work that needs an interactive \
             terminal (for example a bastion host whose menu leads to the real server) or that \
             the user wants to watch; for single commands on the session's own server use \
             kanso_exec, which needs no tab. The tab is placed in the frontmost window without \
             taking focus. An existing authenticated connection is reused; otherwise Kanso \
             connects, asking the user in Kanso for a verification code if the server wants one \
             (this can take minutes; NEEDS_USER if they decline or anything else is needed). Local \
-            sessions can be opened too. Needs full access. The tab can later be closed with \
-            kanso_close_tab by this client only; after this client disconnects it becomes an \
-            ordinary tab.",
+            sessions can be opened too. Needs full access. Always pass purpose. Keep the tab for follow-up \
+            requests instead of closing it after each command. It can be closed with \
+            kanso_close_tab by this client only; after this client disconnects, Kanso closes it \
+            automatically once it has been idle for a few minutes, unless the user has used it.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1368,6 +1425,9 @@ impl KansoHandler {
     ) -> CallToolResult {
         let mut args = ArgsSummary::new();
         args.push_str("session=").push_str(&params.session);
+        if let Some(purpose) = params.purpose.as_deref() {
+            args.push_str(", purpose=").push_str(purpose);
+        }
         if let Some(title) = params.title.as_deref() {
             args.push_str(", title=").push_str(title);
         }
@@ -1380,13 +1440,25 @@ impl KansoHandler {
             let profile = resolved.profile.id;
             let core = self.shared.core.clone();
             let client = self.shared.registry.client_name(self.client_id);
-            let fut = core.mcp_open_session(
-                profile,
-                ConnectMode::NonInteractive,
-                // 宿主摆放标签后会按实际大小调整。
-                GridSize { cols: 80, rows: 24 },
-                &client,
-            );
+            let remote = resolved.profile.kind.kind() != SessionKind::Local;
+            let fut = async {
+                // 先取得无界面会话，标签再共享它的连接：连接因此归 `HeadlessManager` 计时，
+                // 标签关闭后仍保留一段时间，接着操作不必重新认证（spec/mcp.md §2.4）。
+                let _lease = if remote {
+                    Some(self.lease(profile, resolved.access).await?)
+                } else {
+                    None
+                };
+                core.mcp_open_session(
+                    profile,
+                    ConnectMode::NonInteractive,
+                    // 宿主摆放标签后会按实际大小调整。
+                    GridSize { cols: 80, rows: 24 },
+                    &client,
+                )
+                .await
+                .map_err(|e| remote::connect_error(&e))
+            };
             let outcome = self
                 .interruptible(
                     fut,
@@ -1394,15 +1466,15 @@ impl KansoHandler {
                     Subject::Profile(profile, McpAccess::Full),
                     &context.ct,
                 )
-                .await?
-                .map_err(|e| remote::connect_error(&e))?;
+                .await??;
             match outcome {
                 McpConnectOutcome::Connected { session, .. } => {
                     target.set_session(session);
-                    if params.title.is_some() {
-                        self.shared.core.set_session_title(session, params.title);
-                    }
-                    self.register_opened_tab(session)
+                    let title = tab_title(&client, &resolved.profile.name, &params);
+                    self.shared
+                        .core
+                        .set_session_title(session, Some(title.clone()));
+                    self.register_opened_tab(session, title)
                 }
                 McpConnectOutcome::NotConnected => Err(remote::not_connected()),
                 McpConnectOutcome::NeedsUser(need) => Err(remote::needs_user(need)),
@@ -1413,7 +1485,8 @@ impl KansoHandler {
 
     #[tool(
         name = "kanso_close_tab",
-        description = "Close a tab that this MCP client opened with kanso_open_tab. Tabs the \
+        description = "Close a tab that this MCP client opened with kanso_open_tab. Only close it when \
+            the user asks or the work is clearly finished, not after each command. Tabs the \
             user opened, or that another client opened, are refused (ACCESS_DENIED), as are tabs \
             that became ordinary tabs after their opener disconnected. Needs full access.",
         annotations(
@@ -1432,7 +1505,7 @@ impl KansoHandler {
             Some(params.tab),
             args,
             |target| async move {
-                self.resolve_any(session, McpAccess::Full, &target).await?;
+                let resolved = self.resolve_any(session, McpAccess::Full, &target).await?;
                 // 检查与移除原子完成：两个并发的关闭只有一个会真正去关。
                 if !self.shared.tabs.remove_if_owner(session, self.client_id) {
                     return Err(ToolError::new(
@@ -1442,7 +1515,11 @@ impl KansoHandler {
                          disconnected.",
                     ));
                 }
+                if let Some(profile) = resolved.status.info.profile {
+                    self.shared.headless.touch(profile);
+                }
                 self.shared.core.close_session(session);
+                self.shared.delegate.on_session_closed(session);
                 Ok(json!({ "closed": true }))
             },
         )
@@ -1978,7 +2055,9 @@ impl ServerHandler for KansoHandler {
                 "Kanso is a terminal app. These tools let you see and (where the user allows) \
                  use the user's saved terminal sessions. Every session needs the user's \
                  authorization in Kanso: sessions whose access is Off are invisible. When a \
-                 call returns NEEDS_USER, ask the user to open that session in Kanso first.",
+                 call returns NEEDS_USER, ask the user to open that session in Kanso first. \
+                 Reuse a tab you already opened (opened_by_you in kanso_list_sessions) before \
+                 opening another, and keep it open for follow-up requests.",
             )
     }
 
@@ -2030,6 +2109,7 @@ fn list_sessions(
     params: &ListSessionsParams,
     identity: &ClientIdentity,
     mcp_tabs: &McpTabs,
+    client_id: u64,
     gate: &TabGate,
 ) -> Result<Value, ToolError> {
     let accesses: HashMap<_, _> = core
@@ -2101,7 +2181,7 @@ fn list_sessions(
                         .contains(f)
                 })
             })
-            .map(|s| tab_json(core, s, &probe, mcp_tabs, access, gate))
+            .map(|s| tab_json(core, s, &probe, mcp_tabs, client_id, access, gate))
             .collect();
         // 指定了 title 却没有命中的标签时，不返回空壳会话。
         if title_filter.is_some() && tab_items.is_empty() {
@@ -2118,6 +2198,7 @@ fn tab_json(
     info: &kanso_core::SessionInfo,
     probe: &Probe<'_>,
     tabs: &McpTabs,
+    client_id: u64,
     access: McpAccess,
     gate: &TabGate,
 ) -> Value {
@@ -2131,6 +2212,7 @@ fn tab_json(
         },
         // 登记表里有、且打开它的客户端还连着；客户端断开时条目已被移除，标签变成普通标签。
         "opened_by_mcp": tabs.contains(info.id),
+        "opened_by_you": tabs.is_owner(info.id, client_id),
         "is_client_tab": false,
     });
     let status = core.mcp_session_status(info.id);
@@ -2233,6 +2315,7 @@ mod tests {
     struct Activities {
         log: Mutex<Vec<(u64, bool)>>,
         opened: Mutex<Vec<SessionId>>,
+        closed: Mutex<Vec<SessionId>>,
     }
 
     impl McpServerDelegate for Activities {
@@ -2248,6 +2331,9 @@ mod tests {
                 .push((session.raw(), activity.is_some()));
         }
         fn on_session_released(&self, _: SessionId) {}
+        fn on_session_closed(&self, s: SessionId) {
+            self.closed.lock().unwrap().push(s);
+        }
         fn on_audit_changed(&self) {}
     }
 
@@ -2290,13 +2376,14 @@ mod tests {
             core: core.clone(),
             delegate: activities.clone(),
             registry: Arc::new(Registry::new(activities.clone())),
-            gate: TabGate::new(clock),
+            gate: TabGate::new(clock.clone()),
+            clock,
             ancestors: Arc::new(|_| Vec::new()),
             audit,
             headless: HeadlessManager::new(
                 core.clone(),
                 Arc::new(Instant::now),
-                crate::real::headless::IDLE_RELEASE,
+                crate::real::headless::keep_alive(&core),
             ),
             tabs: McpTabs::default(),
             conns: tokio_util::task::TaskTracker::new(),
@@ -2403,7 +2490,7 @@ mod tests {
             .core
             .open_session(OpenTarget::Profile(e.web), GridSize { cols: 80, rows: 24 })
             .unwrap();
-        let err = e.handler.register_opened_tab(tab).unwrap_err();
+        let err = e.handler.register_opened_tab(tab, "T".into()).unwrap_err();
         assert_eq!(err.code, "INTERRUPTED");
         assert!(e.core.session_info(tab).is_none(), "孤儿标签必须被关闭");
         assert!(e.activities.opened.lock().unwrap().is_empty());
@@ -2574,6 +2661,81 @@ mod tests {
     }
 
     #[test]
+    fn tab_titles_name_the_client_and_purpose() {
+        let params = |purpose: Option<&str>, title: Option<&str>| OpenTabParams {
+            session: String::new(),
+            purpose: purpose.map(str::to_owned),
+            title: title.map(str::to_owned),
+        };
+        let t = |client: &str, p: Option<&str>, title: Option<&str>| {
+            tab_title(client, "堡垒机", &params(p, title))
+        };
+        assert_eq!(
+            t("codex-mcp-client", Some("查 日志\n"), None),
+            "Codex · 查 日志"
+        );
+        assert_eq!(t("antigravity-client", None, None), "Antigravity · 堡垒机");
+        assert_eq!(t("claude-code", Some("  "), None), "Claude Code · 堡垒机");
+        assert_eq!(t("", Some("查日志"), None), "查日志");
+        assert_eq!(t("codex", Some("查日志"), Some(" 部署 ")), "部署");
+    }
+
+    /// 遗留标签：空闲满时限才关；改过名的、刚被别的客户端用过的不关。
+    #[tokio::test]
+    async fn orphaned_tabs_are_closed_when_idle_and_untouched() {
+        use crate::real::tabs::ORPHAN_GRACE;
+        let e = env(ClientIdentity::unknown());
+        let shared = &e.handler.shared;
+        shared
+            .registry
+            .open(kanso_types::secret::SecretString::new("t"));
+        let crate::real::registry::Admission::Admitted { id, .. } = shared.registry.admit("t")
+        else {
+            panic!("not admitted")
+        };
+        let open = || {
+            let tab = e
+                .core
+                .open_session(OpenTarget::Profile(e.web), GridSize { cols: 80, rows: 24 })
+                .unwrap();
+            e.core.set_session_title(tab, Some("T".into()));
+            assert!(shared.tabs.register(
+                &shared.registry,
+                &shared.delegate,
+                tab,
+                id,
+                Some("T".into())
+            ));
+            tab
+        };
+        let (idle, renamed, used) = (open(), open(), open());
+        assert!(shared.tabs.is_owner(idle, id));
+        e.core.set_session_title(renamed, Some("我的".into()));
+        let now = || *e.now.lock().unwrap();
+        shared
+            .tabs
+            .release_client(&shared.delegate, id, now(), |_| true);
+
+        *e.now.lock().unwrap() += ORPHAN_GRACE - Duration::from_secs(1);
+        shared.tabs.touch(used, now());
+        shared.sweep_tabs();
+        assert!(e.activities.closed.lock().unwrap().is_empty());
+
+        *e.now.lock().unwrap() += Duration::from_secs(1);
+        shared.sweep_tabs();
+        assert_eq!(*e.activities.closed.lock().unwrap(), vec![idle]);
+        assert!(e.core.session_info(idle).is_none());
+        assert!(e.core.session_info(renamed).is_some());
+        assert!(e.core.session_info(used).is_some());
+
+        *e.now.lock().unwrap() += ORPHAN_GRACE;
+        shared.sweep_tabs();
+        assert_eq!(*e.activities.closed.lock().unwrap(), vec![idle, used]);
+        assert!(!shared.tabs.has_orphans());
+        assert!(e.core.session_info(e.tab).is_some(), "用户的标签不受影响");
+    }
+
+    #[test]
     fn list_sessions_filters_by_tab_title() {
         let e = env(ClientIdentity::unknown());
         let second = e
@@ -2592,6 +2754,7 @@ mod tests {
                 },
                 &ClientIdentity::unknown(),
                 &e.handler.shared.tabs,
+                1,
                 &e.handler.shared.gate,
             )
             .unwrap()
@@ -2631,6 +2794,7 @@ mod tests {
                 },
                 &ClientIdentity::unknown(),
                 &e.handler.shared.tabs,
+                1,
                 &e.handler.shared.gate,
             )
             .unwrap()

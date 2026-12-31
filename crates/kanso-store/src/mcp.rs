@@ -7,8 +7,8 @@ use std::str::FromStr;
 use kanso_types::ProfileId;
 use kanso_types::SessionId;
 use kanso_types::mcp::{
-    MCP_AUDIT_MAX_ROWS, MCP_AUDIT_RETENTION_MS, McpAccess, McpAuditEntry, McpAuditFilter,
-    McpAuditRecord,
+    MCP_AUDIT_MAX_ROWS, MCP_AUDIT_RETENTION_MS, MCP_KEEP_ALIVE_DEFAULT_MINUTES, McpAccess,
+    McpAuditEntry, McpAuditFilter, McpAuditRecord,
 };
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 
@@ -17,6 +17,8 @@ use crate::store::Store;
 
 /// `mcp_local` 里总开关的键。
 const KEY_ENABLED: &str = "enabled";
+/// `mcp_local` 里自建连接保留分钟数的键。
+const KEY_KEEP_ALIVE: &str = "keep_alive_minutes";
 
 fn level_text(level: McpAccess) -> Option<&'static str> {
     match level {
@@ -56,6 +58,32 @@ impl Store {
             "INSERT INTO mcp_local (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![KEY_ENABLED, if enabled { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    /// MCP 自建连接的保留分钟数；没有设置过或内容无效时为默认值。
+    pub fn mcp_keep_alive_minutes(&self) -> Result<u32, StoreError> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM mcp_local WHERE key = ?1",
+                [KEY_KEEP_ALIVE],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .and_then(|v| v.parse().ok())
+            .filter(|minutes| *minutes > 0)
+            .unwrap_or(MCP_KEEP_ALIVE_DEFAULT_MINUTES))
+    }
+
+    /// 设置 MCP 自建连接的保留分钟数。
+    pub fn set_mcp_keep_alive_minutes(&mut self, minutes: u32) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO mcp_local (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![KEY_KEEP_ALIVE, minutes.to_string()],
         )?;
         Ok(())
     }

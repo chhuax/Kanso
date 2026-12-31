@@ -1091,6 +1091,17 @@ mod mcp {
     }
 
     #[test]
+    fn keep_alive_defaults_to_thirty_minutes_and_roundtrips() {
+        let mut s = store();
+        assert_eq!(s.mcp_keep_alive_minutes().unwrap(), 30);
+        s.set_mcp_keep_alive_minutes(60).unwrap();
+        assert_eq!(s.mcp_keep_alive_minutes().unwrap(), 60);
+        // 无效内容按默认值处理。
+        s.set_mcp_keep_alive_minutes(0).unwrap();
+        assert_eq!(s.mcp_keep_alive_minutes().unwrap(), 30);
+    }
+
+    #[test]
     fn access_defaults_off_set_and_clear() {
         let mut s = store();
         let p = ssh("web", None, None);

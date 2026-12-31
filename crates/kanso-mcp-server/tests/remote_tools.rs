@@ -620,3 +620,28 @@ fn blank_client_name_falls_back_to_the_launching_program() {
     let name = f.server.clients()[0].name.clone();
     assert!(!name.is_empty());
 }
+
+/// 为标签新建的连接在标签关闭后保留，接着操作不必重新认证。
+#[test]
+fn connection_built_for_a_tab_outlives_it() {
+    let f = Fixture::started();
+    let web = f.grant("web-01", McpAccess::Full);
+    let mut c = f.client();
+    let tab = c.ok(
+        "kanso_open_tab",
+        json!({"session": web, "purpose": "查日志"}),
+    )["tab"]
+        .as_u64()
+        .unwrap();
+    let listed = c.ok("kanso_list_sessions", json!({}));
+    let item = &listed["sessions"][0]["tabs"][0];
+    assert_eq!(item["title"], "Tester · 查日志");
+    assert_eq!(item["opened_by_you"], true);
+    let other = f.client().ok("kanso_list_sessions", json!({}));
+    assert_eq!(other["sessions"][0]["tabs"][0]["opened_by_you"], false);
+
+    c.ok("kanso_close_tab", json!({"tab": tab}));
+    // 只读级别只能复用已有连接，能执行成功就说明连接还在。
+    f.grant("web-01", McpAccess::ReadOnly);
+    c.ok("kanso_sftp_list", json!({"session": web, "path": "/"}));
+}

@@ -54,6 +54,8 @@ pub(crate) struct ActivityHub {
     /// 与 `cond` 同步递增的版本号，给 async 的等待者（MCP）用：`Condvar` 只能阻塞线程，
     /// 而 MCP 的等待在 tokio 任务里，不能占着工作线程。版本号只用来唤醒，值本身没有含义。
     tick: tokio::sync::watch::Sender<u64>,
+    /// 会话结束时用户是否输入过：结束会重置 tracker，计数随之清零，所以在重置前记下。
+    touched_at_close: AtomicBool,
     /// 最近一批输出到达的时刻（`now()` 的毫秒数）。`kanso_terminal_send` 的"等输出安静"据此判断。
     last_output_ms: AtomicU64,
 }
@@ -84,6 +86,7 @@ impl ActivityHub {
             cond: Condvar::new(),
             epoch: Instant::now(),
             closed: AtomicBool::new(false),
+            touched_at_close: AtomicBool::new(false),
             tick: tokio::sync::watch::Sender::new(0),
             last_output_ms: AtomicU64::new(0),
         })
@@ -218,8 +221,20 @@ impl ActivityHub {
     /// 调用时**不得持有生命周期锁**（见模块文档）。
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        lock(&self.tracker).reset();
+        {
+            let mut tracker = lock(&self.tracker);
+            if tracker.user_inputs() > 0 {
+                self.touched_at_close.store(true, Ordering::Release);
+            }
+            tracker.reset();
+        }
         self.wake();
+    }
+
+    /// 用户是否在这个会话里输入过，会话结束后仍有效。
+    pub(crate) fn user_touched(&self) -> bool {
+        let tracker = lock(&self.tracker);
+        tracker.user_inputs() > 0 || self.touched_at_close.load(Ordering::Acquire)
     }
 
     /// 启动定时线程：到点后调用 `on_tick`。线程只持有会话的弱引用，会话被丢弃后自行退出。

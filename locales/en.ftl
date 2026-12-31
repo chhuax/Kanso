@@ -1065,6 +1065,13 @@ win-mcp-granted-count = { $count ->
     [one] 1 session granted. Configure access in Session Manager or Edit Session.
    *[other] { $count } sessions granted. Configure access in Session Manager or Edit Session.
     }
+win-mcp-keep-alive = Keep AI connections for
+win-mcp-keep-alive-minutes = { $count ->
+    [one] 1 minute
+   *[other] { $count } minutes
+    }
+win-mcp-keep-alive-hint = After AI finishes, connections it signed in to stay open this long, so follow-up requests don't need another sign-in. AI can keep using them during that time, even with no tab open.
+win-mcp-keep-alive-save-failed = Couldn't save how long to keep connections.
 win-mcp-grant-confirm-title = Allow AI tools to access via MCP?
 win-mcp-grant-confirm-body = Connected AI tools can read terminal output and commands, which may contain secrets, tokens, or other sensitive data.
 win-mcp-grant-confirm-action = Allow

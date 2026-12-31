@@ -88,9 +88,42 @@ struct Shared {
     headless: Arc<HeadlessManager>,
     /// MCP 打开的标签登记表，同样每次 `start` 重建。
     tabs: McpTabs,
+    clock: ClockFn,
     /// 所有连接任务都登记在这里，停止时要等它们结束：连接任务里正在执行的工具调用，
     /// 结束时还要写审计，必须赶在审计队列关闭之前。
     conns: TaskTracker,
+}
+
+/// 有遗留标签时的检查间隔。
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 后台任务：关闭客户端断开后遗留的空闲标签；没有遗留标签时只等通知，不空转。
+async fn sweep_loop(shared: Arc<Shared>, stop: CancellationToken) {
+    loop {
+        let wait = async {
+            if shared.tabs.has_orphans() {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+            } else {
+                shared.tabs.orphaned.notified().await;
+            }
+        };
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = wait => {}
+        }
+        let shared = shared.clone();
+        let sweep = tokio::task::spawn_blocking(move || shared.sweep_tabs());
+        if let Err(e) = sweep.await {
+            tracing::warn!("sweeping mcp tabs failed: {e}");
+        }
+    }
+}
+
+impl Shared {
+    fn sweep_tabs(&self) {
+        self.tabs
+            .sweep(&self.core, &self.gate, &self.delegate, (self.clock)());
+    }
 }
 
 /// 单实例锁的结果。
@@ -319,13 +352,15 @@ impl RealServer {
         let shutdown = CancellationToken::new();
         let (sink, rx) = audit::channel();
         let conns = TaskTracker::new();
+        let clock = self
+            .hooks
+            .clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(std::time::Instant::now));
         let headless = HeadlessManager::new(
             self.core.clone(),
-            self.hooks
-                .clock
-                .clone()
-                .unwrap_or_else(|| Arc::new(std::time::Instant::now)),
-            headless::IDLE_RELEASE,
+            clock.clone(),
+            headless::keep_alive(&self.core),
         );
         let shared = Arc::new(Shared {
             core: self.core.clone(),
@@ -340,11 +375,13 @@ impl RealServer {
             audit: sink,
             headless: headless.clone(),
             tabs: McpTabs::default(),
+            clock,
             conns: conns.clone(),
         });
         self.registry.open(token);
         let accept_stop = CancellationToken::new();
-        let accept = runtime.spawn(accept_loop(listener, shared, accept_stop.clone()));
+        let accept = runtime.spawn(accept_loop(listener, shared.clone(), accept_stop.clone()));
+        runtime.spawn(sweep_loop(shared, accept_stop.clone()));
         // reaper 跟随 `shutdown`（在连接任务结束之后才取消），与审计任务同生命周期。
         runtime.spawn(headless.clone().run_reaper(shutdown.clone()));
         let audit_quiet = Arc::new(Mutex::new(false));

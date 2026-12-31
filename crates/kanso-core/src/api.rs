@@ -1380,6 +1380,20 @@ impl Core {
         dispatch!(self, set_mcp_enabled(enabled))
     }
 
+    /// MCP 自建连接空闲多少分钟后断开（spec/mcp.md §2.4）。
+    ///
+    /// - 线程：任意。阻塞：同步，极短。读失败记日志并按默认值处理。
+    pub fn mcp_keep_alive_minutes(&self) -> u32 {
+        dispatch!(self, mcp_keep_alive_minutes())
+    }
+
+    /// 设置 MCP 自建连接的保留分钟数，成功后通知 [`Core::mcp_policy_watch`] 的订阅者，运行中的服务立即采用。
+    ///
+    /// - 线程：任意。阻塞：同步，极短。出错：存储失败返回 `Internal`。
+    pub fn set_mcp_keep_alive_minutes(&self, minutes: u32) -> Result<()> {
+        dispatch!(self, set_mcp_keep_alive_minutes(minutes))
+    }
+
     /// 会话配置的 MCP 访问级别；没有授权、会话不存在或已删除都是 `Off`。
     ///
     /// **不含总开关**：总开关关闭时调用方应当把所有会话都按 `Off` 处理（spec/mcp.md §2.1）。
@@ -1469,6 +1483,13 @@ impl Core {
         Some(status)
     }
 
+    /// 无界面会话所在的连接上是否还有打开的标签。会话不存在时为 `false`。
+    ///
+    /// - 线程：任意。阻塞：同步，极短。
+    pub fn mcp_connection_has_tabs(&self, session: SessionId) -> bool {
+        dispatch!(self, mcp_connection_has_tabs(session))
+    }
+
     /// 读取终端文本（`kanso_terminal_read`）。超过 `max_bytes` 时保留末尾。
     ///
     /// - 线程：任意。阻塞：同步，持终端锁的时间与范围成正比，`Recent` 的行数由调用方限制在 2000 以内。
@@ -1551,7 +1572,7 @@ impl Core {
     /// - `NonInteractive` 新建连接时只为验证码向用户提问：设置了 MFA 密钥的会话弹系统验证框，否则发
     ///   `Prompt`。用户取消、超时，或需要人参与的是别的事情，返回 `NeedsUser`。
     /// - `client`：MCP 客户端自报的名称，显示在验证框里。
-    /// - 自建连接的 5 分钟空闲释放由调用方负责：到期调用 [`Core::close_session`]。
+    /// - 自建连接的空闲释放（时长见 [`Core::mcp_keep_alive_minutes`]）由调用方负责：到期调用 [`Core::close_session`]。
     /// - 线程：任意。阻塞：异步，新建连接时包含握手与认证。
     /// - 出错：配置不存在返回 `NoSuchProfile`；本地配置返回 `NotSupported`；
     ///   连接失败（网络、认证被拒）返回 `User(..)`，消息同普通连接。

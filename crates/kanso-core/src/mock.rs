@@ -96,6 +96,7 @@ struct MockState {
     entitlement: Option<Entitlement>,
     /// MCP 总开关，语义同 kanso-store 的 `mcp_local`。
     mcp_enabled: bool,
+    mcp_keep_alive_minutes: u32,
     /// MCP 授权；没有记录即 `Off`，语义同 `mcp_grants`。
     mcp_grants: HashMap<ProfileId, kanso_types::mcp::McpAccess>,
     /// MCP 审计日志，按追加顺序。
@@ -217,6 +218,7 @@ fn seed_state() -> MockState {
         terminal_options: TerminalOptions::default(),
         entitlement: Entitlement::for_channel(),
         mcp_enabled: false,
+        mcp_keep_alive_minutes: kanso_types::mcp::MCP_KEEP_ALIVE_DEFAULT_MINUTES,
         mcp_grants: HashMap::new(),
         mcp_audit: Vec::new(),
         next_audit_id: 1,

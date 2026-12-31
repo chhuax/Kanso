@@ -369,6 +369,8 @@ mod tests {
             activity: Activity::Idle,
             locked: false,
             terminal_transfer: false,
+            transferring: false,
+            user_touched: false,
             sender_active: false,
             run_blocker: None,
             headless,
